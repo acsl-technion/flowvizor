@@ -185,7 +185,6 @@ class X86Transformer:
 
     def save(self, filename: str):
         json_str = "[\n" + ",\n".join([i.to_json() for i in self.instructions]) + "\n]"
-        # print(json_str)
         with open(filename, "w+") as f:
             f.write(json_str)
 

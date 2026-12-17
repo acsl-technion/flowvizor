@@ -43,7 +43,6 @@ def get_test_case_from_instructions(fuzzer: Fuzzer,
         fp = tempfile.NamedTemporaryFile(dir=TMP_DIR, delete=False)
         path = fp.name
         fp.close()
-    # print(path)
 
     # write the instructions to the file
     with open(path, "w+") as f:
@@ -674,7 +673,7 @@ class FindSpecSourcePass(BaseInstructionMinimizationPass):
         return instructions[:i] + instructions[i + 1:]
 
     def verify_modification(self, test_case: TestCase, inputs: List[Input]) -> bool:
-        global CONF
+        #global CONF
         sf = CONF.enable_speculation_filter
         of = CONF.enable_observation_filter
         CONF.enable_speculation_filter = True

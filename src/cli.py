@@ -98,6 +98,22 @@ def main() -> int:
         default=True,
         help="If set, store all detected violations in working directory.",
     )
+    parser_fuzz.add_argument(
+        "--tests-dir",
+        type=str,
+        required=False,
+        help="A path to directories which contain tests and inputs per test."
+    )
+    parser_fuzz.add_argument(
+        "--generate-mode",
+        action='store_true',
+        help="Generate test case and inputs that will be stored in the working directory."
+    )
+    parser_fuzz.add_argument(
+        "--debug-predictor",
+        action='store_true',
+        help="Prints the model logs into the output."
+    )
 
     # ==============================================================================================
     # Template-based fuzzing
@@ -180,6 +196,11 @@ def main() -> int:
         type=int,
         default=100,
         help="Number of inputs per test case. [IGNORED if --input-dir is set]",
+    )
+    parser_reproduce.add_argument(
+        "--debug-predictor",
+        action='store_true',
+        help="Prints the model logs into the output."
     )
 
     # ==============================================================================================
@@ -372,6 +393,9 @@ def main() -> int:
             "[ERROR]", "Passes --enable-input-seq-pass and --enable-input-diff-pass "
             "require flag --input-outdir to be set.")
         return 1
+    if (getattr(args, "tests_dir", None) and not os.path.isdir(args.tests_dir)):
+        print("[ERROR]", f"The directory `{args.tests_dir}` does not exist")
+        return 1
 
     # Enforce the Unicorn version: New versions of Unicorn have a bug that causes false positives
     # in the fuzzer. This is a temporary workaround until the bug is fixed.
@@ -391,22 +415,25 @@ def main() -> int:
         elif testcase:
             # deprecated mode; will be removed soon (duplicates `reproduce`)
             exit_code = fuzzer.start_from_asm(args.num_test_cases, args.num_inputs, args.timeout,
-                                              args.nonstop, args.save_violations)
+                                              args.nonstop, args.save_violations, args.debug_predictor)
         else:
             exit_code = fuzzer.start_random(args.num_test_cases, args.num_inputs, args.timeout,
-                                            args.nonstop, args.save_violations)
+                                            args.nonstop, args.save_violations, args.tests_dir if args.tests_dir else None, 
+                                            args.generate_mode, args.debug_predictor)
         return exit_code
 
     # Reproducing a violation
     if args.subparser_name == 'reproduce':
         fuzzer = get_fuzzer(args.instruction_set, "", args.testcase, args.inputs)
-        exit_code = fuzzer.start_from_asm(1, args.num_inputs, 0, False, False)
+        exit_code = fuzzer.start_from_asm(1, args.num_inputs, 0, False, False, args.debug_predictor)
         return exit_code
 
     # Stand-alone generation
     if args.subparser_name == "generate":
         fuzzer = get_fuzzer(args.instruction_set, args.working_directory, None, "")
-        fuzzer.generate_test_batch(args.seed, args.num_test_cases, args.num_inputs,
+        # fuzzer.generate_test_batch(args.seed, args.num_test_cases, args.num_inputs,
+                                #    args.permit_overwrite)
+        fuzzer.generate_test_batch_boosting(args.seed, args.num_test_cases, args.num_inputs,
                                    args.permit_overwrite)
         return 0
 

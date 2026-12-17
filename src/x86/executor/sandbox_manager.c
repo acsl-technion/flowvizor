@@ -18,7 +18,7 @@ sandbox_t *sandbox = NULL; // global
 static void *_util_n_data_unaligned = NULL;
 static void *util_n_data = NULL;
 static void *code = NULL;
-
+static void *total_code_blk = NULL; // for vmalloc
 static size_t old_x_size = 0;
 
 static int allocate_util_and_data(size_t n_actors)
@@ -44,12 +44,30 @@ static int allocate_code(size_t n_actors)
     // release old space for sections
     if (code) {
         set_memory_nx((unsigned long)code, old_x_size);
-        SAFE_VFREE(code);
+
+        SAFE_VFREE(total_code_blk);
         loaded_test_case_entry = NULL;
     }
 
     // create new space for sections
-    code = CHECKED_VMALLOC(n_actors * sizeof(actor_code_t));
+    // code = CHECKED_VMALLOC(n_actors * sizeof(actor_code_t));
+    // NOTE: allocate in a fixed 16 bits address. -- only single actor
+    const unsigned long G = 1UL << 16;                 // 64 KiB (2^16)
+
+    int number_of_pages = sizeof(actor_code_t) / PAGE_SIZE;
+    const unsigned long pages_per_64k = (G + PAGE_SIZE - 1) / PAGE_SIZE;
+    const unsigned long total_pages   = pages_per_64k + number_of_pages -1;
+
+    const unsigned long total_bytes   = total_pages * PAGE_SIZE;
+    total_code_blk = CHECKED_VMALLOC(total_bytes);                  /* virtually contiguous */
+    unsigned long base = (unsigned long)total_code_blk;
+
+    unsigned long base_low16 = base & (G - 1);
+    /* how many bytes to bump to the next 64KiB boundary (mod 64KiB) */
+    unsigned long off_bytes = (G - base_low16) & (G - 1);
+
+    code = (void*)(base + off_bytes);
+
     memset(code, 0x90, n_actors * sizeof(actor_code_t)); // pad with nops
 
     // make it executable
@@ -200,12 +218,12 @@ int init_sandbox_manager(void)
 void free_sandbox_manager(void)
 {
     SAFE_VFREE(_util_n_data_unaligned);
-    SAFE_VFREE(code);
+    SAFE_VFREE(total_code_blk);
     util_n_data = NULL;
 
     if (code) {
         set_memory_nx((unsigned long)code, old_x_size);
-        SAFE_VFREE(code);
+        SAFE_VFREE(total_code_blk);
         loaded_test_case_entry = NULL;
     }
 

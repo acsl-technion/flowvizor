@@ -7,3 +7,4 @@ max_bb_per_function: 3
 contract_observation_clause: ct-nonspecstore
 contract_execution_clause:
   - conditional_br_misprediction
+

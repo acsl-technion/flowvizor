@@ -9,6 +9,11 @@
 #include <asm/msr.h>
 #include <asm/spec-ctrl.h>
 
+#include <linux/sched.h> // for task_struct
+#include <linux/kthread.h>  // for kthread_run
+#include <linux/delay.h>    // for msleep
+#include <linux/kernel.h> //for printk
+
 #include "code_loader.h"
 #include "data_loader.h"
 #include "input_parser.h"
@@ -25,8 +30,18 @@
 #include "special_registers.h"
 #include "svm.h"
 #include "vmx.h"
+#include "asm_snippets.h"
+
+
+#define FINISH_STATE 2
+#define PUSH_TO_FINISH_STATE 1
+#define START_STATE 0
 
 measurement_t *measurements = NULL; // global
+
+//should be located far away
+#define MWAIT_MEMORY_OFFSET_ROUND (64 * 21)
+ __attribute__((aligned(4096))) char mwait_memory_area_round[4096 * 32];
 
 int unsafe_bubble(void);
 
@@ -174,24 +189,39 @@ int run_experiment(void)
         uarch_flush();
 
     long rounds = (long)n_inputs;
+    int put_mwait_after = experiment_round_length;
+    if (middle_reset && experiment_round_length % 2 == 0) {
+        put_mwait_after = experiment_round_length / 2; // if middle reset is disabled, we do not want to put mwait in the middle
+    }
+
     for (long i = -uarch_reset_rounds; i < rounds; i++) {
+
         // ignore "warm-up" runs (i<0)uarch_reset_rounds
         long i_ = (i < 0) ? 0 : i;
+        //TODO: need to be in different cpu
 
         // Prepare sandbox
         load_sandbox_data(i_);
         set_faulty_page_permissions();
-
         // Catch all exceptions
         set_test_case_idt();
+         
+        //put mwait here
+        if (((i_ >= 0) && (i_ % put_mwait_after == 0) && reset_on_start_of_round_mode) || mwait_reset_mode)
+        {
+            // printk("Activated mwait on start of round: (i=%d)", i_);    // DEBUG
+            // do a flush (should be in uarch_flush probably) 
+           ENABLE_MWAIT(mwait_memory_area_round + MWAIT_MEMORY_OFFSET_ROUND, mwait_duration); 
+        }
 
-        // Execute
         char *main_data = &sandbox->data[0].main_area[0];
         err = ((int (*)(char *))loaded_test_case_entry)(main_data);
+
 
         // Restore the original IDT and sandbox state
         unset_test_case_idt();
         restore_faulty_page_permissions();
+
         if (err) // Note: this check HAS to be after IDT/PT reset to avoid corrupting system state
             goto cleanup;
 
@@ -298,7 +328,7 @@ int trace_test_case(void)
 {
     int err = 0;
     unsigned long flags;
-
+    
     err = alloc_measurements();
     CHECK_ERR("alloc_measurements");
 
@@ -318,22 +348,20 @@ int trace_test_case(void)
 
     kernel_fpu_begin(); // Enable FPU - just in case, we might use it within the test case
 
-    // prevent preemption
-    get_cpu();
+    get_cpu(); //({ preempt_disable(); __smp_processor_id(); })
     raw_local_irq_save(flags);
 
     // Measurement
     if (n_inputs) {
         err |= unsafe_bubble();
     }
-
+    
     // Post-measurement cleanup
 #if VENDOR_ID == VENDOR_AMD_
     asm volatile("stgi\n"); // enable interrupts in case they were disabled
 #endif
     raw_local_irq_restore(flags);
-    put_cpu();
-
+    put_cpu(); //preempt_enable()
     kernel_fpu_end();
     CHECK_ERR("trace_test_case:cleanup");
     return err;

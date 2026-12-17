@@ -3,7 +3,7 @@ instruction_set: x86-64
 # Model
 contract_observation_clause: ct
 contract_execution_clause:
-  - seq
+  - cond
 
 # Actors
 actors:

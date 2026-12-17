@@ -50,6 +50,7 @@ class X86TargetDesc(TargetDesc):
         "FLAGS": "FLAGS",
         "rip": "RIP",
         "rsp": "RSP",
+        "rbp": "RBP",
         "CF": "CF", "PF": "PF", "AF": "AF", "ZF": "ZF", "SF": "SF", "TF": "TF", "IF": "IF",
         "DF": "DF", "OF": "OF", "AC": "AC",
         "bnd0": "BND0", "bnd1": "BND1", "bnd2": "BND2", "bnd3": "BND3",
@@ -157,12 +158,12 @@ class X86TargetDesc(TargetDesc):
         "present": (0, True),
         "writable": (1, True),
         "user": (2, False),
-        "write-through": (3, False),
-        "cache-disable": (4, False),
+        #"write-through": (3, False),
+        #"cache-disable": (4, False),
         "accessed": (5, True),
         "dirty": (6, True),
         "reserved_bit": (51, False),
-        "non_executable": (63, True),
+        "executable": (63, True),
     }
 
     epte_bits_intel = {
@@ -231,7 +232,11 @@ class X86TargetDesc(TargetDesc):
         "landing_g2h":
             MacroSpec(16, "landing_g2h", ("", "", "", "")),
         "set_data_permissions":
-            MacroSpec(18, "set_data_permissions", ("actor_id", "int", "int", ""))
+            MacroSpec(18, "set_data_permissions", ("actor_id", "int", "int", "")),
+        "execute_ibpb":
+            MacroSpec(19, "execute_ibpb", ("", "", "", "")),
+        "execute_ibhf":
+            MacroSpec(20, "execute_ibhf", ("", "", "", ""))
     }
 
     def __init__(self):
@@ -277,7 +282,7 @@ class X86TargetDesc(TargetDesc):
         return inst.category == "BASE-UNCOND_BR"
 
     @staticmethod
-    def is_call(inst: Instruction) -> bool:
+    def is_direct_call(inst: Instruction) -> bool:
         return inst.category == "BASE-CALL"
 
 
@@ -381,6 +386,7 @@ class X86UnicornTargetDesc(UnicornTargetDesc):
         "XMM15": ucc.UC_X86_REG_XMM15,
         "RIP": -1,
         "RSP": -1,
+        "RBP": -1,
         "CR0": -1,
         "CR2": -1,
         "CR3": -1,
@@ -404,7 +410,7 @@ class X86UnicornTargetDesc(UnicornTargetDesc):
         "TSC": -1,
         "TSCAUX": -1,
     }
-
+    # NOTE: used for tainting I guess
     registers: List[int] = [
         ucc.UC_X86_REG_RAX, ucc.UC_X86_REG_RBX, ucc.UC_X86_REG_RCX, ucc.UC_X86_REG_RDX,
         ucc.UC_X86_REG_RSI, ucc.UC_X86_REG_RDI, ucc.UC_X86_REG_EFLAGS, ucc.UC_X86_REG_RSP

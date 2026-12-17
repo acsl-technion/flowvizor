@@ -12,8 +12,8 @@ instruction_categories:
   - BASE-LOGICAL
 
 # fuzzing configuration
-enable_speculation_filter: true
-enable_observation_filter: true
+enable_speculation_filter: false
+enable_observation_filter: false
 input_gen_entropy_bits: 16
 min_bb_per_function: 2
 max_bb_per_function: 2

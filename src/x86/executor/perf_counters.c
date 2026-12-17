@@ -28,7 +28,9 @@ typedef enum {
     MISPREDICTION_RECOVERY_CYCLES = 3,
     HW_INTERRUPTS_RECEIVED = 4,
     SMI_INTERRUPTS_RECEIVED = 5,
-    DECODE_REDIRECTS = 6
+    DECODE_REDIRECTS = 6,
+    BR_MISP_RETIRED_ALL = 7,
+    BR_MISP_RETIRED_COND_NTAKEN = 8
 } pfc_name_e;
 
 static int get_pfc_config_by_name(pfc_name_e pfc_name, struct pfc_config *config)
@@ -73,17 +75,26 @@ static int get_pfc_config_by_name(pfc_name_e pfc_name, struct pfc_config *config
             //   fetch from resteered path following branch misprediction or machine clear events.
             if (model == 0xBA || model == 0xB7 || model == 0xBF || model == 0x97 || model == 0x9A) {
                 config->evt_num = 0xAD;
-                config->umask = 0x80;
+                config->umask = 0x80; //NOTE think of changing this to 0x01
             } else {
                 config->evt_num = 0x0D;
                 config->umask = 0x01;
             }
             break;
+        case BR_MISP_RETIRED_ALL:
+            config->evt_num = 0xC5;
+            config->umask = 0x00;
+            break;
+        case BR_MISP_RETIRED_COND_NTAKEN:
+            config->evt_num = 0xC5;
+            config->umask = 0x10;
+            break;
         case HW_INTERRUPTS_RECEIVED:
-            //   HW_INTERRUPTS.RECEIVED: Counts the number of hardware interruptions received by the
+            //   HW_INTERRUPTS_RECEIVED: Counts the number of hardware interruptions received by the
             //   processor.
-            config->evt_num = 0xCB;
-            config->umask = 0x01;
+            // config->evt_num = 0xCB;
+            config->evt_num = 0xC5;
+            config->umask = 0x80;
             break;
         default:
             return -1;
@@ -223,14 +234,25 @@ int pfc_configure(void)
     CHECK_ERR("pfc_configure");
     err |= pfc_write(3, &config, 1, 1);
     CHECK_ERR("pfc_configure");
+    
+    err |= get_pfc_config_by_name(BR_MISP_RETIRED_ALL, &config);
+    CHECK_ERR("pfc_configure");
+    err |= pfc_write(4, &config, 1, 1);
+    CHECK_ERR("pfc_configure");
+    
+    // #3: Fuzzing feedback
+    // err |= get_pfc_config_by_name(BR_MISP_RETIRED_COND_NTAKEN, &config);
+    // CHECK_ERR("pfc_configure");
+    // err |= pfc_write(3, &config, 1, 1);
+    // CHECK_ERR("pfc_configure");
 
     // #4: Interrupt detection
-    if (cpuinfo->x86_vendor == X86_VENDOR_INTEL) {
-        err |= get_pfc_config_by_name(HW_INTERRUPTS_RECEIVED, &config);
-        CHECK_ERR("pfc_configure");
-        err |= pfc_write(4, &config, 1, 1);
-        CHECK_ERR("pfc_configure");
-    }
+    // if (cpuinfo->x86_vendor == X86_VENDOR_INTEL) {
+    //     err |= get_pfc_config_by_name(HW_INTERRUPTS_RECEIVED, &config);
+    //     CHECK_ERR("pfc_configure");
+    //     err |= pfc_write(4, &config, 1, 1);
+    //     CHECK_ERR("pfc_configure");
+    // }
 
     // #5: SMI monitoring
     if (cpuinfo->x86_vendor == X86_VENDOR_AMD) {

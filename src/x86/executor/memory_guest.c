@@ -14,7 +14,7 @@
 
 #include "memory_guest.h"
 #include "page_tables_common.h"
-
+#include "vmx.h"
 #define INIT_PTE(PTE, PADDR, P, W, US, PWT, PCD, XD, A)                                            \
     {                                                                                              \
         PTE.present = P;                                                                           \

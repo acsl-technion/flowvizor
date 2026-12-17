@@ -200,9 +200,6 @@ class MWUAnalyser(EquivalenceAnalyserCommon):
         """ Use the Mann-Withney U test to compare htraces """
         _, p_value = stats.mannwhitneyu(htrace1.raw, htrace2.raw)
 
-        # print(set(htrace1.raw), set(htrace2.raw), p_value)
-        # if p_value <= CONF.analyser_stat_threshold:
-        # print(f"p_value={p_value:.6f}")
         return p_value > CONF.analyser_stat_threshold
 
 

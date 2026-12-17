@@ -69,6 +69,12 @@ char pre_run_flush = PRE_RUN_FLUSH_DEFAULT;
 bool enable_hpa_gpa_collisions = HPA_GPA_COLLISIONS_DEFAULT;
 measurement_mode_e measurement_mode = MEASUREMENT_MODE_DEFAULT;
 bool dbg_gpr_mode = DBG_GPR_MODE_DEFAULT;
+bool mwait_reset_mode = MWAIT_RESET_MODE_DEFAULT;
+int64_t mwait_reset_length = MWAIT_RESET_LENGTH_DEFAULT;
+bool reset_on_start_of_round_mode = RESET_ON_START_OF_ROUND_MODE_DEFAULT;
+int experiment_round_length = EXPERIMENT_ROUND_LENGTH_DEFAULT;
+bool middle_reset = MIDDLE_RESET_DEFAULT;
+bool enforce_cbp_seperation = ENFORCE_CBP_SEPERATION_DEFAULT;
 
 struct cpuinfo_x86 *cpuinfo = NULL;
 
@@ -120,18 +126,28 @@ static ssize_t warmups_store(struct kobject *kobj, struct kobj_attribute *attr, 
                              size_t count);
 static struct kobj_attribute warmups_attribute = __ATTR(warmups, 0666, warmups_show, warmups_store);
 
+
+//setting length of round --- could be changed during the execution (NOTE: probably should be when delivering inputs)
+static ssize_t experiment_round_length_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf,
+                             size_t count);
+static struct kobj_attribute experiment_round_length_attribute = __ATTR(experiment_round_length, 0666, NULL, experiment_round_length_store);
+
+static ssize_t enable_reset_in_middle_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf,
+                             size_t count);
+static struct kobj_attribute enable_reset_in_middle_attribute = __ATTR(enable_reset_in_middle, 0666, NULL, enable_reset_in_middle_store);
+
 /// Getting the sandbox base address
 ///
 static ssize_t print_sandbox_base_show(struct kobject *kobj, struct kobj_attribute *attr,
                                        char *buf);
 static struct kobj_attribute print_sandbox_base_attribute =
-    __ATTR(print_sandbox_base, 0664, print_sandbox_base_show, NULL);
+    __ATTR(print_sandbox_base, 0666, print_sandbox_base_show, NULL);
 
 /// Getting the base address of the memory region where the test case is loaded
 ///
 static ssize_t print_code_base_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf);
 static struct kobj_attribute print_code_base_attribute =
-    __ATTR(print_code_base, 0664, print_code_base_show, NULL);
+    __ATTR(print_code_base, 0666, print_code_base_show, NULL);
 
 /// Control SSBP patch
 ///
@@ -190,6 +206,34 @@ static ssize_t enable_dbg_gpr_mode(struct kobject *kobj, struct kobj_attribute *
 static struct kobj_attribute enable_dbg_gpr_mode_attribute =
     __ATTR(enable_dbg_gpr_mode, 0666, NULL, enable_dbg_gpr_mode);
 
+
+/// Enable/Disable Mwait mode
+
+static ssize_t enable_mwait_reset_mode(struct kobject *kobj, struct kobj_attribute *attr,
+    const char *buf, size_t count);
+static struct kobj_attribute enable_mwait_reset_mode_attribute =
+__ATTR(enable_mwait_reset_mode, 0666, NULL, enable_mwait_reset_mode);
+
+//Enable/Disable reset on start of round mode (mwait/ibpb)
+static ssize_t enable_reset_on_start_of_round_mode(struct kobject *kobj, struct kobj_attribute *attr,
+    const char *buf, size_t count);
+static struct kobj_attribute enable_reset_on_start_of_round_mode_attribute =
+__ATTR(enable_reset_on_start_of_round_mode, 0666, NULL, enable_reset_on_start_of_round_mode);
+
+//Control mwait duration
+static ssize_t set_mwait_reset_length(struct kobject *kobj, struct kobj_attribute *attr,
+    const char *buf, size_t count);
+static ssize_t mwait_reset_length_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf);
+static struct kobj_attribute set_mwait_reset_length_attribute =
+__ATTR(set_mwait_reset_length, 0666, mwait_reset_length_show, set_mwait_reset_length);
+
+//CBP-seperation flag (for making sure branches in macros dont interfere with test branches)
+static ssize_t enforce_cbp_seperation_store(struct kobject *kobj, struct kobj_attribute *attr,
+                                          const char *buf, size_t count);
+static ssize_t enforce_cbp_seperation_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf);
+static struct kobj_attribute enforce_cbp_seperation_attribute =
+__ATTR(enforce_cbp_seperation, 0666, enforce_cbp_seperation_show, enforce_cbp_seperation_store);
+
 /// Debugging interface
 ///
 static ssize_t dbg_dump_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf);
@@ -205,6 +249,8 @@ static struct attribute *sysfs_attributes[] = {
     &test_case_attribute.attr,
     &inputs_attribute.attr,
     &warmups_attribute.attr,
+    &experiment_round_length_attribute.attr,
+    &enable_reset_in_middle_attribute.attr,
     &print_sandbox_base_attribute.attr,
     &print_code_base_attribute.attr,
     &enable_ssbp_patch_attribute.attr,
@@ -213,6 +259,10 @@ static struct attribute *sysfs_attributes[] = {
     &measurement_mode_attribute.attr,
     &enable_quick_and_dirty_mode_attribute.attr,
     &enable_dbg_gpr_mode_attribute.attr,
+    &enable_mwait_reset_mode_attribute.attr,
+    &set_mwait_reset_length_attribute.attr,
+    &enforce_cbp_seperation_attribute.attr,
+    &enable_reset_on_start_of_round_mode_attribute.attr,
     &dbg_dump_attribute.attr,
     &dbg_guest_page_tables_attribute.attr,
     &enable_hpa_gpa_collisions_attribute.attr,
@@ -258,7 +308,7 @@ static ssize_t trace_show(struct kobject *kobj, struct kobj_attribute *attr, cha
         if (count >= (4096 - 128))
             return count; // we will continue in the next call of this function
 
-        measurement_t m = measurements[next_measurement_id];
+        measurement_t m = measurements[next_measurement_id]; // which input
         retval =
             sprintf(&buf[count], "%llu,%llu,%llu,%llu,%llu,%llu\n", m.htrace[0], m.pfc_reading[0],
                     m.pfc_reading[1], m.pfc_reading[2], m.pfc_reading[3], m.pfc_reading[4]);
@@ -357,6 +407,21 @@ static ssize_t warmups_store(struct kobject *kobj, struct kobj_attribute *attr, 
     return count;
 }
 
+static ssize_t experiment_round_length_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf,
+                             size_t count)
+{
+    sscanf(buf, "%d", &experiment_round_length);
+    return count;
+}
+static ssize_t enable_reset_in_middle_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf,
+                             size_t count)
+{
+    unsigned value = 0;
+    sscanf(buf, "%u", &value);
+    middle_reset = (value == 0) ? false : true;
+    return count;
+}
+
 static ssize_t print_sandbox_base_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
     return sprintf(buf, "%llx\n", (long long unsigned)sandbox->data[0].main_area);
@@ -426,7 +491,11 @@ static ssize_t measurement_mode_store(struct kobject *kobj, struct kobj_attribut
             measurement_mode = PARTIAL_PRIME_PROBE;
         break;
     case 'F':
-        measurement_mode = FLUSH_RELOAD;
+        if (enforce_cbp_seperation){
+            measurement_mode = FLUSH_RELOAD_PADDED;
+        }else{
+            measurement_mode = FLUSH_RELOAD;
+        }
         break;
     case 'E':
         measurement_mode = EVICT_RELOAD;
@@ -484,6 +553,50 @@ static ssize_t enable_dbg_gpr_mode(struct kobject *kobj, struct kobj_attribute *
     sscanf(buf, "%u", &value);
     dbg_gpr_mode = (value == 0) ? false : true;
     return count;
+}
+
+static ssize_t enable_mwait_reset_mode(struct kobject *kobj, struct kobj_attribute *attr,
+    const char *buf, size_t count)
+{
+    unsigned value = 0;
+    sscanf(buf, "%u", &value);
+    mwait_reset_mode = (value == 0) ? false : true;
+    return count;
+}
+
+static ssize_t enable_reset_on_start_of_round_mode(struct kobject *kobj, struct kobj_attribute *attr,
+    const char *buf, size_t count)
+{
+    unsigned value = 0;
+    sscanf(buf, "%u", &value);
+    reset_on_start_of_round_mode = (value == 0) ? false : true; //TODO: update here for having more options (ibpb or mwait)
+    return count;
+}
+
+static ssize_t set_mwait_reset_length(struct kobject *kobj, struct kobj_attribute *attr,
+    const char *buf, size_t count)
+{
+    int64_t value = 0;
+    sscanf(buf, "%lld", &value);
+    mwait_reset_length = value;
+    return count;
+}
+
+static ssize_t mwait_reset_length_show(struct kobject *kobj, struct kobj_attribute *attr,char *buf)
+{
+    return sprintf(buf, "%lld\n",mwait_reset_length);
+}
+
+static ssize_t enforce_cbp_seperation_store(struct kobject *kobj, struct kobj_attribute *attr,
+                                          const char *buf, size_t count){
+    unsigned value = 0;
+    sscanf(buf, "%u", &value);
+    enforce_cbp_seperation = (value == 0) ? false : true;
+    return count;
+}
+
+static ssize_t enforce_cbp_seperation_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf){
+    return sprintf(buf, "%d\n", enforce_cbp_seperation);
 }
 
 /// Dump all global variables

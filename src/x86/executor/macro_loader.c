@@ -15,6 +15,10 @@
 #include "test_case_parser.h"
 #include "vmx.h"
 
+// For reading / writing to files
+#include <linux/fs.h>
+#include <linux/slab.h>
+
 // Max sizes for sanity checks
 #define MAX_MACRO_START_OFFSET 0x100
 #define MAX_MACRO_LENGTH       0x800
@@ -34,6 +38,7 @@ typedef enum {
     TYPE_FAST_PARTIAL_PRIME,
     TYPE_PROBE,
     TYPE_FLUSH,
+    TYPE_FLUSH_PADDED,
     TYPE_EVICT,
     TYPE_RELOAD,
     TYPE_TSC_START,
@@ -56,6 +61,8 @@ typedef enum {
     TYPE_LANDING_H2G,
     TYPE_LANDING_G2H,
     TYPE_SET_DATA_PERMISSIONS,
+    TYPE_EXECUTE_IBPB,
+    TYPE_EXECUTE_IBHF
 } macro_subtype_e;
 
 // Descriptor of a macro
@@ -108,6 +115,9 @@ static size_t main_prologue_size = 0;
 // =================================================================================================
 // Helper functions
 // =================================================================================================
+
+
+
 /// @brief Check if the given pointer points to a token marking the start of a macro
 /// @param ptr
 /// @return True if the pointer points to the start of a macro, false otherwise
@@ -326,6 +336,35 @@ static void __attribute__((noipa)) body_macro_probe(void)
 }
 
 // Flush + Reload and variants
+static void __attribute__((noipa)) body_macro_flush_padded(void)
+{
+    asm volatile(".quad " xstr(MACRO_START));
+    asm_volatile_intel("nop\n"             // NOP alignment to make sure PC[5]=0
+                       "nop\n"
+                       "nop\n"
+                       "nop\n"
+                       "nop\n"
+                       "nop\n"
+                       "nop\n"
+                       "nop\n"
+                       "nop\n"
+                       "nop\n"
+                       "nop\n"
+                       "nop\n"
+                       "nop\n"
+                       "nop\n"
+                       "nop\n"             //
+                       MACRO_PROLOGUE()    //
+                       "lea rbx, [r14]\n"  //
+                       FLUSH("rbx", "rax") //
+                       READ_PFC_START()    //
+                       SET_SR_STARTED()    //
+                       MACRO_EPILOGUE()    //
+                       "lfence\n"          //
+    );
+    asm volatile(".quad " xstr(MACRO_END));
+}
+
 static void __attribute__((noipa)) body_macro_flush(void)
 {
     asm volatile(".quad " xstr(MACRO_START));
@@ -340,6 +379,8 @@ static void __attribute__((noipa)) body_macro_flush(void)
     );
     asm volatile(".quad " xstr(MACRO_END));
 }
+
+
 
 static void __attribute__((noipa)) body_macro_reload(void)
 {
@@ -796,6 +837,31 @@ static inline size_t start_macro_set_data_permissions(macro_args_t args, uint8_t
     APPEND_U8_TO_DEST(0x5c);
     return cursor;
 }
+// MACRO_EXECUTE_IBPB ----------------------------------------------------------------------
+static void __attribute__((noipa)) body_macro_execute_ibpb(void)
+{
+    asm volatile(".quad " xstr(MACRO_START));
+    asm_volatile_intel(""                                              //
+                    MACRO_PROLOGUE()                                  //
+                    "mov rcx, 73\n"                                  //
+                    "mov rax, 1\n"                                  //
+                    "xor rdx, rdx\n"                               //
+                    "wrmsr\n"                                     //
+                    MACRO_EPILOGUE()                             //
+    );
+    asm volatile(".quad " xstr(MACRO_END));
+}
+
+static void __attribute__((noipa)) body_macro_execute_ibhf(void)
+{
+    asm volatile(".quad " xstr(MACRO_START));
+    asm_volatile_intel(""                                              //
+                    MACRO_PROLOGUE()     
+                    ".byte 0xF3, 0x48, 0x0F, 0x1E, 0xF8\n"        //
+                    MACRO_EPILOGUE()                             //
+    );
+    asm volatile(".quad " xstr(MACRO_END));
+}
 
 // =================================================================================================
 // Determining the macro subtype from the macro ID and current configuration
@@ -809,6 +875,7 @@ static macro_descr_t macro_descriptors[] = {
     [TYPE_FAST_PARTIAL_PRIME] = {.start = NULL, .body = body_macro_fast_partial_prime},
     [TYPE_PROBE] = {.start = NULL, .body = body_macro_probe},
     [TYPE_FLUSH] = {.start = NULL, .body = body_macro_flush},
+    [TYPE_FLUSH_PADDED] = {.start = NULL, .body = body_macro_flush_padded},
     [TYPE_EVICT] = {.start = NULL, .body = body_macro_prime},
     [TYPE_RELOAD] = {.start = NULL, .body = body_macro_reload},
     [TYPE_TSC_START] = {.start = NULL, .body = body_macro_tsc_start},
@@ -836,6 +903,8 @@ static macro_descr_t macro_descriptors[] = {
     [TYPE_LANDING_H2G] = {.start = start_macro_landing_h2g, .body = NULL},
     [TYPE_LANDING_G2H] = {.start = start_macro_landing_g2h, .body = NULL},
     [TYPE_SET_DATA_PERMISSIONS] = {.start = start_macro_set_data_permissions, .body = NULL},
+    [TYPE_EXECUTE_IBPB] = {.start = NULL, .body = body_macro_execute_ibpb},
+    [TYPE_EXECUTE_IBHF] = {.start = NULL, .body = body_macro_execute_ibhf}
 };
 
 /// @brief Determine the macro subtype from the macro ID and current configuration
@@ -863,6 +932,9 @@ static macro_descr_t *get_macro_subtype_from_id(uint64_t macro_id)
         case FLUSH_RELOAD:
             macro_subtype = TYPE_FLUSH;
             break;
+        case FLUSH_RELOAD_PADDED:
+            macro_subtype = TYPE_FLUSH_PADDED;
+            break;
         case EVICT_RELOAD:
             macro_subtype = TYPE_EVICT;
             break;
@@ -883,6 +955,7 @@ static macro_descr_t *get_macro_subtype_from_id(uint64_t macro_id)
             macro_subtype = TYPE_FAULT_AND_PROBE;
             break;
         case FLUSH_RELOAD:
+        case FLUSH_RELOAD_PADDED:
         case EVICT_RELOAD:
             macro_subtype = TYPE_FAULT_AND_RELOAD;
             break;
@@ -903,6 +976,7 @@ static macro_descr_t *get_macro_subtype_from_id(uint64_t macro_id)
             macro_subtype = TYPE_PROBE;
             break;
         case FLUSH_RELOAD:
+        case FLUSH_RELOAD_PADDED:
         case EVICT_RELOAD:
             macro_subtype = TYPE_RELOAD;
             break;
@@ -958,6 +1032,12 @@ static macro_descr_t *get_macro_subtype_from_id(uint64_t macro_id)
         break;
     case MACRO_SET_DATA_PERMISSIONS:
         macro_subtype = TYPE_SET_DATA_PERMISSIONS;
+        break;
+    case MACRO_EXECUTE_IBPB:
+        macro_subtype = TYPE_EXECUTE_IBPB;
+        break;
+    case MACRO_EXECUTE_IBHF:
+        macro_subtype = TYPE_EXECUTE_IBHF;
         break;
     default:
         PRINT_ERRS("get_macro_subtype_from_id", "macro_id %llu is not valid\n", macro_id);
@@ -1046,6 +1126,11 @@ int expand_macro(tc_symbol_entry_t *macro, uint8_t *code_dest, uint8_t *macro_de
     macro_descr_t *descr = get_macro_subtype_from_id(type_id);
     ASSERT(descr != NULL, "expand_macro");
 
+    // // DEBUG: for knowing the start address of the FLUSH() macro
+    // if (type_id == MACRO_MEASUREMENT_START){
+    //     printk(KERN_INFO "flush macro start in address: %px\n", &macro_dest[macro_cursor]);
+    // }
+
     // Code area: Replace the NOP with a relative 32-bit jump to the expanded macro
     uint32_t target = (uint32_t)(&macro_dest[macro_cursor] - code_dest - jmp_opcode_size);
     code_dest[code_cursor++] = 0xe9; // start of the jump opcode
@@ -1082,6 +1167,7 @@ int expand_macro(tc_symbol_entry_t *macro, uint8_t *code_dest, uint8_t *macro_de
     macro_dest[macro_cursor++] = 0xe8;
 
     *macro_size = macro_cursor;
+
     return 0;
 }
 

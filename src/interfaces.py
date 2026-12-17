@@ -6,6 +6,8 @@ SPDX-License-Identifier: MIT
 """
 from __future__ import annotations
 
+import math
+import random
 import shutil
 import xxhash
 from typing import List, Dict, Tuple, Optional, NamedTuple
@@ -90,28 +92,44 @@ class MacroSpec(NamedTuple):
 # ==================================================================================================
 # Note: the constants *must* be identical to the actor_data_t and actor_code_t in executor
 # - Data layout:
-#   +-------------------+ (page-aligned)
+#   +-------------------+ (page-aligned) --- high address
 #   | OVERFLOW_PAD_SIZE |
 #   +-------------------+
 #   | REG_INIT_AREA_SIZE|
 #   +-------------------+ (page-aligned)
+#   |DISPATCH_TABLE_SIZE| 
+#   +-------------------+ 
+#   | STACK_AREA_SIZE   |
+#   +-------------------+ (page-aligned)
 #   | FAULTY_AREA_SIZE  |
-#   +-------------------+ (page-aligned)
+#   +-------------------+ (page-aligned) 
 #   | MAIN_AREA_SIZE    |
-#   +-------------------+ (page-aligned)
+#   +-------------------+ (page-aligned) <==== r14 (sandbox_base)
 #   | UNDERFLOW_PAD_SIZE|
 #   +-------------------+
 #   | MACRO_STACK_SIZE  |
-#   +-------------------+ (page-aligned)
+#   +-------------------+ (page-aligned) --- low address
+
+
+#-----------------------------------------------------
+# page 1
 MACRO_STACK_SIZE = 64
 UNDERFLOW_PAD_SIZE = (PAGE_SIZE - MACRO_STACK_SIZE)
+# page 2
 MAIN_AREA_SIZE = PAGE_SIZE
+# page 3
 FAULTY_AREA_SIZE = PAGE_SIZE
+# page 4
+STACK_AREA_SIZE = PAGE_SIZE
+# page 5
+DISPATCH_TABLE_SIZE = PAGE_SIZE
+# page 6
 GPR_SUBREGION_SIZE = 64  # 8 64-bit GPRs
 SIMD_SUBREGION_SIZE = 256  # 8 256-bit YMMs
 REG_INIT_AREA_SIZE = (GPR_SUBREGION_SIZE + SIMD_SUBREGION_SIZE)
 OVERFLOW_PAD_SIZE = (PAGE_SIZE - REG_INIT_AREA_SIZE)
-SANDBOX_DATA_SIZE = MAIN_AREA_SIZE + FAULTY_AREA_SIZE + 2 * PAGE_SIZE
+#----------------------------------------------------
+SANDBOX_DATA_SIZE = MAIN_AREA_SIZE + FAULTY_AREA_SIZE + 4 * PAGE_SIZE
 
 
 def get_sandbox_addr(sandbox_base: int, name: str):
@@ -120,12 +138,14 @@ def get_sandbox_addr(sandbox_base: int, name: str):
         "macro_stack": lambda x: x - UNDERFLOW_PAD_SIZE - MACRO_STACK_SIZE,
         "underflow_pad": lambda x: x - UNDERFLOW_PAD_SIZE,
         "main": lambda x: x,
-        "faulty": lambda x: x + MAIN_AREA_SIZE,
-        "sp": lambda x: x + MAIN_AREA_SIZE - 8,
-        "gpr": lambda x: x + MAIN_AREA_SIZE + FAULTY_AREA_SIZE,
-        "simd": lambda x: x + MAIN_AREA_SIZE + FAULTY_AREA_SIZE + GPR_SUBREGION_SIZE,
-        "reg_init": lambda x: x + MAIN_AREA_SIZE + FAULTY_AREA_SIZE,
-        "overflow_pad": lambda x: x + MAIN_AREA_SIZE + FAULTY_AREA_SIZE + REG_INIT_AREA_SIZE,
+        "faulty": lambda x: x +MAIN_AREA_SIZE,
+        "sp": lambda x: x +MAIN_AREA_SIZE +FAULTY_AREA_SIZE+ STACK_AREA_SIZE - 8,
+        "stack_end": lambda x: x + MAIN_AREA_SIZE + FAULTY_AREA_SIZE, # stack lowest address
+        "dispatch_table": lambda x: x + MAIN_AREA_SIZE + FAULTY_AREA_SIZE+STACK_AREA_SIZE,
+        "gpr": lambda x: x + MAIN_AREA_SIZE +STACK_AREA_SIZE+DISPATCH_TABLE_SIZE+ FAULTY_AREA_SIZE,
+        "simd": lambda x: x + MAIN_AREA_SIZE+STACK_AREA_SIZE+DISPATCH_TABLE_SIZE + FAULTY_AREA_SIZE + GPR_SUBREGION_SIZE,
+        "reg_init": lambda x: x + MAIN_AREA_SIZE +STACK_AREA_SIZE+DISPATCH_TABLE_SIZE+ FAULTY_AREA_SIZE,
+        "overflow_pad": lambda x: x + MAIN_AREA_SIZE +STACK_AREA_SIZE+DISPATCH_TABLE_SIZE+ FAULTY_AREA_SIZE + REG_INIT_AREA_SIZE,
     }
     if name not in name_to_addr:
         raise Exception(f"Invalid sandbox region name: {name}")
@@ -372,6 +392,9 @@ class FlagsOperand(Operand):
                f"{self._flag_names[8]}{self._flag_values[8]}"
 
     def _get_flag_list(self, types) -> List[str]:
+        """
+        Which types are interesting
+        """
         flags = []
         for i, type_ in enumerate(self._flag_values):
             if type_ in types:
@@ -452,6 +475,7 @@ class Instruction:
         self.category = category
         self.control_flow = control_flow
 
+    #what if there are multiple options?
     @classmethod
     def from_spec(cls, spec: InstructionSpec, is_instrumentation=False):
         # Make sure there are exactly three vertices, though :)
@@ -645,6 +669,13 @@ class BasicBlock:
                 count += 1
         return count
 
+    def __getitem__(self, idx):
+        if idx < 0 or idx >= len(self):
+            raise IndexError("Index out of range")
+        current_instruction = self.start
+        for _ in range(idx):
+            current_instruction = current_instruction.next
+        return current_instruction
     def insert_after(self, position: Optional[Instruction], inst: Instruction):
         if not position:
             if not self.start:
@@ -671,7 +702,6 @@ class BasicBlock:
                 return
             else:
                 position = self.start
-
         previous = position.previous
         position.previous = inst
         inst.next = position
@@ -680,6 +710,24 @@ class BasicBlock:
             previous.next = inst
         else:
             self.start = inst
+
+    def insert_somewhere(self, inst: Instruction):
+        """
+        Insert the instruction in a random and legal place in the basic block.
+        """
+        if len(self) == 0:
+            instruction_to_insert_after = None
+        else:
+            instruction_to_insert_after = random.choice(self)
+            while instruction_to_insert_after is not None and instruction_to_insert_after.is_instrumentation:
+                instruction_to_insert_after = instruction_to_insert_after.previous
+                # don't want to insert between instrumentation to affected op, and between 2 instrumentation, also not before the last instruction
+        if instruction_to_insert_after is None:
+            # would insert at the beginning
+            self.insert_before(instruction_to_insert_after, inst)
+        else:
+            # would insert after the instruction
+            self.insert_after(instruction_to_insert_after, inst)
 
     def delete(self, target: Instruction):
         # verify that this instruction indeed belongs to this BB
@@ -706,6 +754,7 @@ class BasicBlock:
             next_.previous = previous
 
     def insert_terminator(self, terminator: Instruction):
+        # self.insert_after(self.end, terminator)
         self.terminators.append(terminator)
 
     def get_first(self):
@@ -719,6 +768,7 @@ class Function:
     name: str
     owner: Actor
     _all_bb: List[BasicBlock]
+    dispatch_table: DispatchTable
     exit: BasicBlock
     obj_file_offset: int = 0
 
@@ -727,6 +777,7 @@ class Function:
         self.owner = owner
         self.exit = BasicBlock(f".exit_{name.removeprefix('.function_')}")
         self._all_bb = []
+        self.dispatch_table = DispatchTable()
 
     def __len__(self):
         return len(self._all_bb)
@@ -785,8 +836,94 @@ class TestCase:
 
     def save(self, path: str) -> None:
         shutil.copy2(self.asm_path, path)
+    
+    # TODO: should be executed after every change in the test case functions
+    def update_dispatch_tables(self):
+        """
+        Update the dispatch tables for all functions in the test case.
+        This is used to ensure that the dispatch tables are correctly initialized
+        before the test case is executed.
+        """
+        DispatchTable.update_offsets([f.dispatch_table for f in self.functions])        
 
+class DispatchTable:
+    _entry_size: int = 8  # size of each entry in the dispatch table (64-bit address)
+    _num_of_entries: int = DISPATCH_TABLE_SIZE // _entry_size
 
+    table : dict[str,tuple[list,int]] # for each basic block - a tuple of (list of targets, starting index)
+    next_index: int # when constructing, save the next index to be used
+
+    table_offset: int = 0 # in relative to start of dispatchTable section (First table)
+    def __init__(self):
+        self.table = defaultdict(lambda: ([], 0))
+        self.next_index = 0
+        self.table_offset = 0
+
+    def add_jmp(self, bb_name: str, target: list[BasicBlock]):
+        """
+        Add a target basic block to the dispatch table for the given basic block name.
+        If the basic block already exists, append the target to the existing list.
+        """
+        #For now only: force it to be a power of 2
+        original_size = len(target)
+        aligned_size = pow(2, math.ceil(math.log2(original_size)))
+        # update target
+        target = target + target[:aligned_size-original_size]
+        if bb_name not in self.table:
+            self.table[bb_name] = (target, self.next_index)
+            self.next_index += len(target)
+        else:
+            # do not support for now - adding to an existing entry
+            raise Exception(f"ERROR: Dispatch table entry for {bb_name} already exists")
+
+        if self.next_index > self._num_of_entries:
+            raise Exception(f"ERROR: Dispatch table overflow: {self.next_index} entries, max {self._num_of_entries} allowed")
+    
+    def get_bb_index(self, bb_name: str) -> int:
+        """
+        Get the starting index of the basic block in the dispatch table.
+        If the basic block does not exist, returns -1.
+        """
+        if bb_name in self.table:
+            return self.table[bb_name][1]
+        else:
+            return -1
+    
+    def get_bb_targets(self, bb_name: str) -> List[BasicBlock]:
+        """
+        Get the list of target basic blocks for the given basic block name.
+        If the basic block does not exist, raise an exception.
+        """
+        if bb_name in self.table:
+            return self.table[bb_name][0]
+        else:
+            raise Exception(f"ERROR: Dispatch table entry for {bb_name} does not exist")
+    
+    def get_entry_size(self) -> int:
+        """
+        Get the size of each entry in the dispatch table.
+        """
+        return self._entry_size
+    
+    def get_offset(self) -> int:
+        """
+        Get the offset of the dispatch table in the sandbox memory.
+        This is used to calculate the absolute address of the dispatch table.
+        """
+        return self.table_offset
+    #return current size, and not maximal
+    def get_table_size(self) -> int:
+        """
+        Get the size of the dispatch table in bytes.
+        This is used to calculate the size of the dispatch table section in the sandbox memory.
+        """
+        return self.next_index * self._entry_size
+    @staticmethod
+    def update_offsets(tables : List[DispatchTable]):
+        offset = 0 
+        for table in tables:
+            table.table_offset = offset
+            offset += table.get_table_size()
 # ==================================================================================================
 # Traces
 # ==================================================================================================
@@ -801,10 +938,12 @@ class CTrace:
     """
     raw: List[int]
     hash_: int
+    br_mispredicted_retired: Optional[int]
 
-    def __init__(self, raw_trace: List) -> None:
+    def __init__(self, raw_trace: List, br_mispredicted_retired: Optional[int] = None) -> None:
         self.raw = raw_trace
         self.hash_ = xxhash.xxh64(str(raw_trace), seed=0).intdigest()
+        self.br_mispredicted_retired = br_mispredicted_retired
 
     def __eq__(self, other):
         return self.hash_ == other.hash_
@@ -838,7 +977,7 @@ class HTrace:
     performance counters collected together with the hardware trace. The hash is used to compare
     traces for equality.
     """
-    raw: List[int]
+    raw: List[int] # each value represent all cache for single iteration
     hash_: int
     perf_counters: np.ndarray
     perf_counters_max: List[int]
@@ -974,7 +1113,7 @@ class TargetDesc(ABC):
 
     @staticmethod
     @abstractmethod
-    def is_call(inst: Instruction) -> bool:
+    def is_direct_call(inst: Instruction) -> bool:
         pass
 
 
@@ -983,7 +1122,7 @@ class AsmParser(ABC):
     and producing TestCases from them """
 
     @abstractmethod
-    def parse_file(self, asm_file: str) -> TestCase:
+    def parse_file(self, asm_file: str, disable_assembler: bool = False) -> TestCase:
         """
         Read a test case from a file and create a complete TestCase object based on it.
         Used instead of create_test_case when Revizor works with a user-provided test case.
@@ -1019,6 +1158,14 @@ class Generator(ABC):
 
     @abstractmethod
     def create_test_case(self, path: str, disable_assembler: bool = False) -> TestCase:
+        """
+        Generate a random test case base on the config options.
+        Run instrumentation passes and print the result into a file
+        """
+        pass
+    
+    @abstractmethod
+    def create_test_case_with_training(self, path: str,input_path: str, disable_assembler: bool = False) -> TestCase:
         """
         Generate a random test case base on the config options.
         Run instrumentation passes and print the result into a file
@@ -1126,9 +1273,16 @@ class Model(ABC):
                  tracer: Tracer,
                  enable_mismatch_check_mode: bool = False):
         self.code_start = code_start
+        # TODO: here put the constant value
+        #------------------- Suggested Bug Fix -------------------
+        self.code_execution_start = self.code_start + 0x27c
+        # NOTE: Target: use the correct address for contract and printing, and preserve the original for accessing the TestCase
+        # ---------------------------------------------------------
         self.sandbox_base = sandbox_base
         self.tracer = tracer
         self.mismatch_check_mode = enable_mismatch_check_mode
+
+        self.reset_in_middle = False
 
         self.instruction_coverage = defaultdict(int)
         super().__init__()
@@ -1149,6 +1303,13 @@ class Model(ABC):
     def trace_test_case_with_taints(self, inputs, nesting) -> Tuple[List[CTrace], List[InputTaint]]:
         pass
 
+    def inform_current_path_start(self, turn_on : bool = False) -> None:
+        """ 
+        Inform the model to use middle reset.
+        :param n_inputs: number of inputs that will generated.
+        """
+        
+        self.reset_in_middle = turn_on
 
 class Executor(ABC):
     mismatch_check_mode: bool = False
@@ -1177,6 +1338,13 @@ class Executor(ABC):
 
     @abstractmethod
     def read_base_addresses(self) -> Tuple[int, int]:
+        pass
+
+    @abstractmethod
+    def inform_current_path_start(self, n_inputs: int):
+        """ Inform the executor about the request of the middle reset..
+        :param n_inputs: number of inputs that will generated
+        """
         pass
 
     @abstractmethod

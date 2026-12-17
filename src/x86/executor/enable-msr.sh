@@ -2,7 +2,6 @@
 
 #enable and make performance counters available, run it with sudo
 modprobe msr
-#echo "2" > /sys/devices/cpu/rdpmc
 
-#enable timed Mwait
-sudo bash -c 'modprobe msr; CUR=$(rdmsr 0xe2); ENABLED=$(printf "%x" $((0x$CUR | 2147483648))); wrmsr -a 0xe2 0x$ENABLED'
+#enable timed Mwait (bit 31) and disable C3/C1 auto-demotion (bits 25, 26),
+sudo bash -c 'modprobe msr; CUR=$(rdmsr 0xe2); NEW=$(printf "%x" $(( (0x$CUR | 0x80000000) & ~0x6000000 ))); wrmsr -a 0xe2 0x$NEW'

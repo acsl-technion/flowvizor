@@ -56,6 +56,7 @@ typedef enum {
     TYPE_LANDING_H2G,
     TYPE_LANDING_G2H,
     TYPE_SET_DATA_PERMISSIONS,
+    TYPE_EXECUTE_IBPB
 } macro_subtype_e;
 
 // Descriptor of a macro
@@ -796,6 +797,21 @@ static inline size_t start_macro_set_data_permissions(macro_args_t args, uint8_t
     APPEND_U8_TO_DEST(0x5c);
     return cursor;
 }
+// MACRO_EXECUTE_IBPB ----------------------------------------------------------------------
+static void __attribute__((noipa)) body_macro_execute_ibpb(void)
+{
+    asm volatile(".quad " xstr(MACRO_START));
+    asm_volatile_intel(""                                              //
+                    MACRO_PROLOGUE()                                  //
+                    "mov rcx, 73\n"                                  //
+                    "mov rax, 1\n"                                  //
+                    "xor rdx, rdx\n"                               //
+                    "wrmsr\n"                                     //
+                    MACRO_EPILOGUE()                             //
+                    "lfence\n"                                  //
+    );
+    asm volatile(".quad " xstr(MACRO_END));
+}
 
 // =================================================================================================
 // Determining the macro subtype from the macro ID and current configuration
@@ -836,6 +852,7 @@ static macro_descr_t macro_descriptors[] = {
     [TYPE_LANDING_H2G] = {.start = start_macro_landing_h2g, .body = NULL},
     [TYPE_LANDING_G2H] = {.start = start_macro_landing_g2h, .body = NULL},
     [TYPE_SET_DATA_PERMISSIONS] = {.start = start_macro_set_data_permissions, .body = NULL},
+    [TYPE_EXECUTE_IBPB] = {.start = NULL, .body = body_macro_execute_ibpb}
 };
 
 /// @brief Determine the macro subtype from the macro ID and current configuration
@@ -958,6 +975,9 @@ static macro_descr_t *get_macro_subtype_from_id(uint64_t macro_id)
         break;
     case MACRO_SET_DATA_PERMISSIONS:
         macro_subtype = TYPE_SET_DATA_PERMISSIONS;
+        break;
+    case MACRO_EXECUTE_IBPB:
+        macro_subtype = TYPE_EXECUTE_IBPB;
         break;
     default:
         PRINT_ERRS("get_macro_subtype_from_id", "macro_id %llu is not valid\n", macro_id);

@@ -10,6 +10,7 @@
 #include "hardware_desc.h"
 #include "measurement.h"
 #include <asm/msr-index.h>
+#include <asm/mwait.h>
 
 #ifndef VENDOR_ID
 #error "VENDOR_ID is not defined! Make sure to include this header late enough."
@@ -207,7 +208,7 @@
 // =================================================================================================
 // L1D Prime+Probe
 // =================================================================================================
-// TODO: generate this code dynamically
+// TODO: generate this code dynamically -- puts in all ways
 #if L1D_ASSOCIATIVITY == 2
 #define PRIME_ONE_SET(BASE, OFFSET, TMP)                 \
         "mov "TMP", "OFFSET"                ; mfence \n" \
@@ -305,6 +306,9 @@
         "mfence;                                            \n"
 
 
+// put 1 --- if result from PFC < L1D_ASSOCIATIVITY (number of sets)
+// if there is a hit (there wasn't an access there in the testcase)
+// understand - why L1D_ASSOCIATIVITY?
 // clobber: rax, rcx, rdx
 #define PROBE_INTEL(BASE, OFFSET, TMP, DEST)            \
         "xor "DEST", "DEST"                         \n" \
@@ -430,7 +434,76 @@
 #define RELOAD(BASE, OFFSET, TMP, DEST) RELOAD_AMD(BASE, OFFSET, TMP, DEST)
 #endif
 
+#define STR_HELPER(x) #x
+#define STR(x) STR_HELPER(x)
+
+// NOTE: maybe be carefull with registers
+//r15 points to util_t
+#define ENABLE_MWAIT(monitored_addr, offset)\
+        {\
+        uint64_t a, d; \
+        asm volatile("movq %0, %%rdi\n\t" \
+        "movq %%rdi, %%rax\n\t" \
+        "movq $0, %%rcx\n\t" \
+        "movq $0, %%rdx\n\t" \
+        "monitor\n\t" \
+        : \
+        : "r"(monitored_addr) \
+        : "rax", "rdi", "rcx", "rdx", "memory");\
+        asm volatile("mfence");\
+        asm volatile("rdtscp" : "=a"(a), "=d"(d) :: "rcx");\
+        a = (d << 32) | a; \
+        asm volatile("mfence");\
+        uint64_t wakeup = a + offset;\
+        asm volatile("mwait" :: "a"(0x60), "b"(wakeup & 0xffffffff), "d"((wakeup >> 32)), "c"(2));\
+        }
+
+#define ENABLE_IBPB()\
+{\
+    asm volatile(   "mov $73, %%rcx\n\t" \
+                    "mov $1, %%rax\n\t"   \
+                    "xor %%rdx, %%rdx\n\t" \
+                    "wrmsr\n\t"  \
+                    "lfence\n\t" \
+                    : \
+                    : \
+                    : "rax", "rdx", "rcx", "memory" \
+    );\
+}
+
 // =================================================================================================
+#define RD_MSR64(msr, out) do {                         \
+    uint32_t _lo, _hi;                                 \
+    asm volatile ("rdmsr"                              \
+                  : "=a"(_lo), "=d"(_hi)               \
+                  : "c"(msr));                         \
+    (out) = ((uint64_t)_hi << 32) | _lo;               \
+} while (0)
+
+#define WR_MSR64(msr, val) do {                         \
+    uint32_t _lo = (uint32_t)((val) & 0xFFFFFFFFu);    \
+    uint32_t _hi = (uint32_t)((val) >> 32);            \
+    asm volatile ("wrmsr\n\tlfence"                    \
+                  :                                    \
+                  : "c"(msr), "a"(_lo), "d"(_hi)       \
+                  : "memory");                         \
+} while (0)
+
+#define ENABLE_BHI_DIS_S() do {                        \
+    uint64_t _v;                                       \
+    RD_MSR64(MSR_IA32_SPEC_CTRL, _v);                   \
+    _v |= SPEC_CTRL_BHI_DIS_S;                         \
+    WR_MSR64(MSR_IA32_SPEC_CTRL, _v);                   \
+} while (0)
+
+#define DISABLE_BHI_DIS_S() do {                       \
+    uint64_t _v;                                       \
+    RD_MSR64(MSR_IA32_SPEC_CTRL, _v);                   \
+    _v &= ~SPEC_CTRL_BHI_DIS_S;                        \
+    WR_MSR64(MSR_IA32_SPEC_CTRL, _v);                   \
+} while (0)
+
+
 // Macro stack management
 // =================================================================================================
 /// @brief A sequence of instructions that switches the stack pointer to the macro stack

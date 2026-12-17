@@ -9,6 +9,11 @@
 #include <asm/msr.h>
 #include <asm/spec-ctrl.h>
 
+#include <linux/sched.h> // for task_struct
+#include <linux/kthread.h>  // for kthread_run
+#include <linux/delay.h>    // for msleep
+#include <linux/kernel.h> //for printk
+
 #include "code_loader.h"
 #include "data_loader.h"
 #include "input_parser.h"
@@ -25,8 +30,18 @@
 #include "special_registers.h"
 #include "svm.h"
 #include "vmx.h"
+#include "asm_snippets.h"
+
+
+#define FINISH_STATE 2
+#define PUSH_TO_FINISH_STATE 1
+#define START_STATE 0
 
 measurement_t *measurements = NULL; // global
+
+//should be located far away
+#define MWAIT_MEMORY_OFFSET_ROUND (64 * 21)
+ __attribute__((aligned(4096))) char mwait_memory_area_round[4096 * 32];
 
 int unsafe_bubble(void);
 
@@ -175,23 +190,69 @@ int run_experiment(void)
 
     long rounds = (long)n_inputs;
     for (long i = -uarch_reset_rounds; i < rounds; i++) {
+
         // ignore "warm-up" runs (i<0)uarch_reset_rounds
         long i_ = (i < 0) ? 0 : i;
+        //TODO: need to be in different cpu
 
         // Prepare sandbox
         load_sandbox_data(i_);
         set_faulty_page_permissions();
-
         // Catch all exceptions
         set_test_case_idt();
+        
+        
+        int round_length = experiment_round_length;
+        //put mwait here
+        //first input
+        if((i_% round_length) == 0)
+        {
+            if(reset_on_start_of_round_mode)
+            {
+                // do a flush (should be in uarch_flush probably) 
+                ENABLE_MWAIT(mwait_memory_area_round + MWAIT_MEMORY_OFFSET_ROUND, 50000000);                // ENABLE_IBPB();
+
+            }
+            else
+            {
+            
+                //TODO: add ibpb - if want to use reset on start)
+            }
+        }
+        // DO mwait before last input
+        else if (mwait_reset_length != -1 && (i_ % round_length  == mwait_evaluation_reset_before_input_idx)) // -1 == do not use reset evaluation.
+        {
+            if(mwait_reset_length >= 0)
+            {
+                // do a flush (should be in uarch_flush probably)
+                ENABLE_MWAIT(mwait_memory_area_round + MWAIT_MEMORY_OFFSET_ROUND, mwait_reset_length);
+            }
+            else if (mwait_reset_length == -2) // -2 == use ibpb in the reset evaluation.
+            {
+                ENABLE_IBPB();
+            }
+            else if (mwait_reset_length == -3) // bhi_dis_s for checking effect on ibp
+            {
+                ENABLE_BHI_DIS_S();
+                DISABLE_BHI_DIS_S();
+            } 
+            else if (mwait_reset_length == -4) // bhi_dis_s for checking effect on btb
+            {
+                DISABLE_BHI_DIS_S();
+                ENABLE_BHI_DIS_S();
+            } 
+        }
 
         // Execute
+
         char *main_data = &sandbox->data[0].main_area[0];
         err = ((int (*)(char *))loaded_test_case_entry)(main_data);
+
 
         // Restore the original IDT and sandbox state
         unset_test_case_idt();
         restore_faulty_page_permissions();
+
         if (err) // Note: this check HAS to be after IDT/PT reset to avoid corrupting system state
             goto cleanup;
 
@@ -298,7 +359,7 @@ int trace_test_case(void)
 {
     int err = 0;
     unsigned long flags;
-
+    
     err = alloc_measurements();
     CHECK_ERR("alloc_measurements");
 
@@ -318,22 +379,20 @@ int trace_test_case(void)
 
     kernel_fpu_begin(); // Enable FPU - just in case, we might use it within the test case
 
-    // prevent preemption
-    get_cpu();
+    get_cpu(); //({ preempt_disable(); __smp_processor_id(); })
     raw_local_irq_save(flags);
 
     // Measurement
     if (n_inputs) {
         err |= unsafe_bubble();
     }
-
+    
     // Post-measurement cleanup
 #if VENDOR_ID == VENDOR_AMD_
     asm volatile("stgi\n"); // enable interrupts in case they were disabled
 #endif
     raw_local_irq_restore(flags);
-    put_cpu();
-
+    put_cpu(); //preempt_enable()
     kernel_fpu_end();
     CHECK_ERR("trace_test_case:cleanup");
     return err;

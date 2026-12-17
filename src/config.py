@@ -114,23 +114,30 @@ class Conf:
     instruction_blocklist_append: List[str] = []
     """ instruction_blocklist_append: same as instruction_blocklist, but the list is added
     to the existing blocklist instead of replacing it """
+    security_premitives: List[str] = []
+    """ security_premitives: list of security premitives to check when generating programs """
+    
     program_generator_seed: int = 0
     """ program_generator_seed: seed of the program generator """
     program_size: int = 24
     """ program_size: size of generated programs """
     avg_mem_accesses: int = 12
     """ avg_mem_accesses: average number of memory accesses in generated programs """
+    min_function_per_actor: int = 1
+    """ min_function_per_actor: minimal number of functions per actor in generated programs """
+    max_function_per_actor: int = 1
+    """ max_function_per_actor: maximum number of functions per actor in generated programs """
     min_bb_per_function: int = 1
     """ min_bb_per_function: minimal number of basic blocks per function in generated programs """
     max_bb_per_function: int = 2
     """ max_bb_per_function: maximum number of basic blocks per function in generated programs """
     min_successors_per_bb: int = 1
-    """ min_bb_per_function: min. number of successors for each basic block in generated programs
+    """ min_successors_per_bb: max. number of successors for each basic block in generated programs
     Note 1: this config option is a *hint*; it could be ignored if the instruction set does not
     have the necessary instructions to satisfy it, or if a certain number of successor is required
     for correctness"""
     max_successors_per_bb: int = 1
-    """ min_bb_per_function: min. number of successors for each basic block in generated programs
+    """ max_successors_per_bb: min. number of successors for each basic block in generated programs
     Note: this config option is a *hint*; it could be ignored if the instruction set does not
     have the necessary instructions to satisfy it, or if a certain number of successor is required
     for correctness """
@@ -147,7 +154,10 @@ class Conf:
     trigger exceptions. This option modifies this behavior by permitting the generator to produce
     'unsafe' instruction sequences that could potentially trigger an exception. Model and executor
      will also be configured to handle these exceptions gracefully """
-
+    use_call_alternative_probability: float = 1.0
+    """ use_call_alternative_probability: probability of using a call alternative instruction instead of call;
+    e.g. when use_call_alternative_probability = 1.0, the generator will always use push+jmp instead of call,
+    when use_call_alternative_probability = 0.0, the generator would use only call without (push+jmp) """
     # ==============================================================================================
     # Input Generator
     input_generator: str = 'random'
@@ -178,7 +188,8 @@ class Conf:
     # Executor
     executor: str = x86_config.try_get_cpu_vendor()
     """ executor: executor type """
-    executor_mode: str = 'P+P'
+    executor_mode: str = 'F+R'
+    # executor_mode: str = 'P+P'
     """ executor_mode: hardware trace collection mode """
     executor_warmups: int = 5
     """ executor_warmups: number of warmup rounds executed before starting to collect
@@ -239,6 +250,23 @@ class Conf:
     color: bool = False
 
     # ==============================================================================================
+    add_training: bool = False
+    do_pruning: bool = False
+    dbg_predictor: bool = False
+    model_only: bool = False
+    # ==============================================================================================
+    # ============================================================================================
+    x86_executor_enable_mwait_reset: bool = False
+    """ x86_executor_enable_mwait_reset: if True, the executor will reset the CPU state using mwait"""
+   
+    x86_executor_enable_reset_on_start_of_round: bool = False
+    """ x86_executor_enable_reset_on_start_of_round: if True, the executor will reset the CPU state on the start of every round(using ibpb/mwait)"""
+
+    mwait_evaluation: bool = False
+    x86_executor_mwait_duration_length: int = 0
+    mwait_evaluation_reset_before_input_idx: int = -1
+    """ x86_executor_mwait_duration_length: duration length for mwait reset in microseconds"""
+    # ============================================================================================
     # Alternatives for config options (also extended by ISA-specific config.py)
     _option_values: Dict[str, List] = {
         "fuzzer": ["basic", "architectural", "archdiff"],
@@ -247,7 +275,7 @@ class Conf:
         "input_generator": ["random"],
         "model": ["x86-unicorn"],
         "contract_execution_clause": [
-            "seq", "no_speculation", "seq-assist", "cond", "conditional_br_misprediction", "bpas",
+            "seq", "no_speculation", "seq-assist", "cond", "cond-am", "cond-indirect", "conditional_br_misprediction","indirect","rsb","return", "return-indirect-BTB", "bpas",
             "nullinj-fault", "nullinj-assist", "delayed-exception-handling", "div-zero",
             "div-overflow", "meltdown", "fault-skip", "noncanonical", "vspec-ops-div",
             "vspec-ops-memory-faults", "vspec-ops-memory-assists", "vspec-ops-gp", "vspec-all-div",
@@ -322,7 +350,6 @@ class Conf:
 
         # set the rest of the options
         for var, value in config_update.items():
-            # print(f"CONF: setting {var} to {value}")
             if var == "generator_faults_allowlist":
                 self.update_handled_faults_with_generator_faults(value)
                 self.safe_set(var, value)

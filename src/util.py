@@ -4,7 +4,7 @@ File: Global classes that provide service to all Revizor modules
 Copyright (C) Microsoft Corporation
 SPDX-License-Identifier: MIT
 """
-
+import time
 import xxhash
 from datetime import datetime
 from typing import NoReturn, Dict, List
@@ -233,6 +233,8 @@ class Logger:
             self.line_ending = '\n' if CONF.multiline_output else ''
             self.redraw_mode = False if CONF.multiline_output else True
             self.start_time = start_time
+            self.start_time_model = start_time
+            self.end_time_model = start_time
         self.inform("fuzzer", start_time.strftime('Starting at %H:%M:%S'))
 
     def fuzzer_start_round(self, round_id):
@@ -292,7 +294,7 @@ class Logger:
                 print("================================ Statistics ================================"
                       "===\n")
                 print(STAT)
-            print(f"Duration: {(now - self.start_time).total_seconds():.1f}")
+            print(f"Duration: {(self.end_time_model - self.start_time_model).total_seconds():.3f}")
             print(datetime.today().strftime('Finished at %H:%M:%S'))
 
     def trc_fuzzer_dump_traces(self, model: Model, inputs, htraces, reference_htraces, ctraces,
@@ -330,17 +332,25 @@ class Logger:
             if i > 100 and not self.dbg_dump_traces_unlimited:
                 self.warning("fuzzer", "Trace output is limited to 100 traces")
                 break
-            ctrace_full = model.dbg_get_trace_detailed(inputs[i], nesting)
+            ctrace_full = model.dbg_get_trace_detailed(inputs[i], nesting) # calculates only alone
             print(f"- Input {i}:")
             if self.dbg_dump_ctraces:
-                print(f"  CTr: {ctrace_colorize(ctrace_full) if CONF.color else ctrace_full} "
-                      f"| Hash: {ctraces[i]}")
+                # print(f"  CTr: {ctrace_colorize(ctrace_full) if CONF.color else ctrace_full} "
+                #       f"| Hash: {ctraces[i]}")
+                print(f"| Hash: {ctraces[i]}")
             if self.dbg_dump_htraces:
                 print(f"  HTr:\n{pretty_htrace(htraces[i], offset='    ')}", end="")
             if CONF.color and htraces[i].perf_counters_max[0] > htraces[i].perf_counters_max[1]:
                 print(f"  Feedback: {YELLOW}{htraces[i].perf_counters_max}{COL_RESET}")
             else:
-                print(f"  Feedback: {htraces[i].perf_counters_max}")
+                print("[", end="")
+                for j, m in enumerate(htraces[i].perf_counters_max):
+                    if j == 2: 
+                        print(f"BR_MISP_RETIRED.COND_NTAKEN={m}, ",end="")
+                    if j < len(htraces[i].perf_counters_max) - 1:
+                        print(f"{m}, ",end="")
+                    else:
+                        print(f"{m}]")
         self.dbg_model = org_debug_state
 
     def dbg_fuzzer_dump_architectural_traces(self, hardware_regs: List[List[int]],
@@ -498,7 +508,7 @@ class Logger:
         if not self.dbg_model:
             return
 
-        section_offset = address - (model.code_start + model.current_actor.id_ * SANDBOX_CODE_SIZE)
+        section_offset = address - (model.code_execution_start + model.current_actor.id_ * SANDBOX_CODE_SIZE)
         address_map = model.test_case.address_map[model.current_actor.id_]
         if section_offset not in address_map:
             return
@@ -512,7 +522,7 @@ class Logger:
 
         code_offset = address - model.code_start
         if model.in_speculation:
-            name = f"[transient, nesting = {len(model.checkpoints)}] " + name
+            name = f"[transient, nesting = {model.curr_nesting}] " + name
         name = f"0x{code_offset:<2x}: {name}"
         if code_offset == model.exit_addr - model.code_start - 1:
             name += " [test_case_exit]"
@@ -573,7 +583,7 @@ def bit_count(n):
 
 def pretty_htrace(htrace: HTrace, offset: str = ""):
     final_str = ""
-    counter = Counter(htrace.raw)
+    counter = Counter(htrace.raw) # how many times this trace was observed 
     trace_distribution = sorted(counter.items(), key=lambda x: x[1], reverse=True)
 
     if CONF.executor_mode == "TSC":

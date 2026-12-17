@@ -11,7 +11,8 @@ avg_mem_accesses: 16
 logging_modes:
   - info
   - stat
-
+  - dbg_dump_htraces
+  - dbg_dump_ctraces 
 instruction_categories:
 - BASE-BINARY
 - BASE-BITBYTE

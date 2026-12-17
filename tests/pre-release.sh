@@ -259,9 +259,9 @@ function fuzz_no_verify() {
 printf "Starting at $(date '+%H:%M:%S on %d.%m.%Y')\n\n"
 
 run "v1"
+run "zdo"
 run "v1-store"
 run "v1-var"
 run "v4"
-run "zdi"
 run "sco"
 run "ooo"

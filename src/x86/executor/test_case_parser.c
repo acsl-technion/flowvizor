@@ -59,6 +59,7 @@ static actor_metadata_t *_allocated_actor_table;
 static tc_symbol_entry_t *_allocated_symbol_table;
 static tc_section_metadata_entry_t *_allocated_metadata;
 static tc_section_t *_allocated_data;
+static tc_section_t *_allocated_dispatch_table;
 
 /// @brief Initialize the state machine
 /// @param buf A pointer to the buffer containing (a portion of) the test case
@@ -90,6 +91,7 @@ static int __batch_tc_parsing_start(const char *buf)
     test_case->symbol_table_size = new_n_symbols * sizeof(tc_symbol_entry_t);
     test_case->metadata_size = new_n_actors * sizeof(tc_section_metadata_entry_t);
     test_case->sections_size = new_n_actors * sizeof(tc_section_t);
+    test_case->dispatch_tables_size = new_n_actors * sizeof(tc_section_t);
 
     // Allocate memory for the test case
     if (new_n_symbols > highest_n_symbols || !_allocated_symbol_table) {
@@ -105,6 +107,7 @@ static int __batch_tc_parsing_start(const char *buf)
         _allocated_actor_table = CHECKED_MALLOC(test_case->actor_table_size);
         _allocated_metadata = CHECKED_MALLOC(test_case->metadata_size);
         _allocated_data = CHECKED_VMALLOC(test_case->sections_size);
+        _allocated_dispatch_table = CHECKED_VMALLOC(test_case->dispatch_tables_size);
         highest_n_actors = new_n_actors;
     }
 
@@ -113,12 +116,14 @@ static int __batch_tc_parsing_start(const char *buf)
     memset(_allocated_symbol_table, 0, highest_n_symbols * sizeof(tc_symbol_entry_t));
     memset(_allocated_metadata, 0, highest_n_actors * sizeof(tc_section_metadata_entry_t));
     memset(_allocated_data, 0, highest_n_actors * sizeof(tc_section_t));
+    memset(_allocated_dispatch_table, 0, highest_n_actors * sizeof(tc_section_t));
 
     test_case->actor_table = _allocated_actor_table;
     test_case->symbol_table = _allocated_symbol_table;
     test_case->metadata = _allocated_metadata;
     test_case->sections = _allocated_data;
-
+    test_case->dispatch_table = _allocated_dispatch_table;
+    
     // set globals
     n_symbols = new_n_symbols;
     n_actors = new_n_actors;
@@ -216,8 +221,9 @@ ssize_t parse_test_case_buffer(const char *buf, size_t count, bool *finished)
 {
     ASSERT(*finished == false, "parse_test_case_buffer");
 
-    static size_t curr_section_id = 0;
+    static size_t curr_section_id = 0; 
     static size_t curr_section_start = 0;
+    static size_t curr_code_section_end = 0;
     static size_t curr_section_end = 0;
     ssize_t consumed_bytes = 0;
     ssize_t byte_id = 0;
@@ -270,38 +276,62 @@ ssize_t parse_test_case_buffer(const char *buf, size_t count, bool *finished)
     {
         if (curr_section_id == 0) {
             curr_section_start = metadata_end;
-            curr_section_end = metadata_end + test_case->metadata[0].size;
+            curr_code_section_end = curr_section_start + test_case->metadata[0].size; 
+            curr_section_end = curr_section_start + test_case->metadata[0].size+
+                               test_case->metadata[0].reserved;
+
         }
-        // printk(KERN_ERR "parse_test_case_buffer: curr_section_start = %lu; curr_section_end =
-        // "
-        //                 "%lu; curr_section_id = %lu\n",
-        //        curr_section_start, curr_section_end, curr_section_id);
+        // printk(KERN_ERR "parse_test_case_buffer: curr_section_start = %lu; curr_section_end = %lu,curr_code_section_end =%lu; curr_section_id = %lu\n",
+        //        curr_section_start, curr_section_end, curr_code_section_end ,curr_section_id);
 
         size_t func_cursor = _cursor - curr_section_start;
         bool func_finished = false;
-        for (; byte_id < count;) {
-            test_case->sections[curr_section_id].code[func_cursor] = buf[byte_id];
-            byte_id++;
-            func_cursor++;
-            if (func_cursor >= test_case->metadata[curr_section_id].size) {
+        ASSERT_MSG(curr_code_section_end - curr_section_start <= 4096, "parse_test_case_buffer",
+        "Code section size (%lu) is larger than 4096 bytes\n",
+                   curr_code_section_end - curr_section_start);
+
+        for (; byte_id < count;) 
+        {
+            if(func_cursor < curr_code_section_end)
+            {
+                test_case->sections[curr_section_id].code[func_cursor] = buf[byte_id];
+                byte_id++;
+                func_cursor++;
+            }
+            else if(func_cursor < curr_section_end)
+            {
+                //put the dispatch table right after the code section
+                test_case->sections[curr_section_id].code[func_cursor-curr_code_section_end] = buf[byte_id];
+                byte_id++;
+                func_cursor++;   
+            }
+
+            //all paths reach this
+            if(func_cursor >=  curr_section_end - curr_section_start) 
+            {
                 func_finished = true;
                 break;
             }
         }
+
         _cursor = func_cursor + curr_section_start;
         consumed_bytes = byte_id;
 
-        if (func_finished) {
+        if (func_finished) 
+        {
             curr_section_id++;
             curr_section_start = curr_section_end;
-            curr_section_end = curr_section_end + test_case->metadata[curr_section_id].size;
+            //check for not causing segFault
+            curr_section_end = curr_section_end + test_case->metadata[curr_section_id].size + test_case->metadata[curr_section_id].reserved;
         }
     }
 
     // Check whether we are done
-    if (curr_section_id >= n_actors) {
+    if (curr_section_id >= n_actors)
+     {
         curr_section_id = 0;
         curr_section_start = 0;
+        curr_code_section_end = 0;
         curr_section_end = 0;
 
         _is_receiving_test_case = false;
@@ -335,6 +365,7 @@ int init_test_case_parser(void)
     _allocated_symbol_table = CHECKED_MALLOC(1);
     _allocated_metadata = CHECKED_MALLOC(sizeof(tc_section_metadata_entry_t));
     _allocated_data = CHECKED_VMALLOC(sizeof(tc_section_t));
+    _allocated_dispatch_table = CHECKED_VMALLOC(sizeof(tc_section_t));
 
     // Dummy test case
     test_case = CHECKED_MALLOC(sizeof(test_case_t));
@@ -346,6 +377,7 @@ int init_test_case_parser(void)
     test_case->symbol_table = _allocated_symbol_table;
     test_case->metadata = _allocated_metadata;
     test_case->sections = _allocated_data;
+    test_case->dispatch_table = _allocated_dispatch_table;
 
     actors = test_case->actor_table;
     return 0;
@@ -358,5 +390,6 @@ void free_test_case_parser(void)
     SAFE_FREE(_allocated_symbol_table);
     SAFE_FREE(_allocated_metadata);
     SAFE_VFREE(_allocated_data);
+    SAFE_VFREE(_allocated_dispatch_table);
     actors = NULL;
 }

@@ -98,6 +98,12 @@ def main() -> int:
         default=True,
         help="If set, store all detected violations in working directory.",
     )
+    parser_fuzz.add_argument(
+        "--tests-dir",
+        type=str,
+        required=False,
+        help="A path to directories which contain tests and inputs per test."
+    )
 
     # ==============================================================================================
     # Template-based fuzzing
@@ -372,6 +378,9 @@ def main() -> int:
             "[ERROR]", "Passes --enable-input-seq-pass and --enable-input-diff-pass "
             "require flag --input-outdir to be set.")
         return 1
+    if (getattr(args, "tests_dir", None) and not os.path.isdir(args.tests_dir)):
+        print("[ERROR]", f"The directory `{args.tests_dir}` does not exist")
+        return 1
 
     # Enforce the Unicorn version: New versions of Unicorn have a bug that causes false positives
     # in the fuzzer. This is a temporary workaround until the bug is fixed.
@@ -394,7 +403,7 @@ def main() -> int:
                                               args.nonstop, args.save_violations)
         else:
             exit_code = fuzzer.start_random(args.num_test_cases, args.num_inputs, args.timeout,
-                                            args.nonstop, args.save_violations)
+                                            args.nonstop, args.save_violations, args.tests_dir if args.tests_dir else None)
         return exit_code
 
     # Reproducing a violation

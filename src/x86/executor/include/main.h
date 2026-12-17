@@ -40,7 +40,17 @@ extern bool enable_mpx; // MPX - unused on AMD
 #define MPX_DEFAULT false
 extern bool dbg_gpr_mode;
 #define DBG_GPR_MODE_DEFAULT false
+extern bool mwait_reset_mode;
+#define MWAIT_RESET_MODE_DEFAULT false
 
+extern int64_t mwait_reset_length;
+#define MWAIT_RESET_LENGTH_DEFAULT -1
+extern int mwait_evaluation_reset_before_input_idx;
+#define MWAIT_EVALUATION_RESET_DEFAFULT -1
+extern bool reset_on_start_of_round_mode;
+#define RESET_ON_START_OF_ROUND_MODE_DEFAULT true
+extern int experiment_round_length; // number of distinct inputs in a round [inp0, inp1, ..., inpN, inp0, inp1, ..., inpN, ...]
+#define EXPERIMENT_ROUND_LENGTH_DEFAULT 1
 // Linux Kernel compatibility
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0)
 #include <linux/kallsyms.h>

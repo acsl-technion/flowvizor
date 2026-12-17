@@ -28,7 +28,9 @@ typedef enum {
     MISPREDICTION_RECOVERY_CYCLES = 3,
     HW_INTERRUPTS_RECEIVED = 4,
     SMI_INTERRUPTS_RECEIVED = 5,
-    DECODE_REDIRECTS = 6
+    DECODE_REDIRECTS = 6,
+    BR_MISP_RETIRED_COND = 7,
+    BR_MISP_RETIRED_COND_NTAKEN = 8
 } pfc_name_e;
 
 static int get_pfc_config_by_name(pfc_name_e pfc_name, struct pfc_config *config)
@@ -78,6 +80,14 @@ static int get_pfc_config_by_name(pfc_name_e pfc_name, struct pfc_config *config
                 config->evt_num = 0x0D;
                 config->umask = 0x01;
             }
+            break;
+        case BR_MISP_RETIRED_COND:
+            config->evt_num = 0xC5;
+            config->umask = 0x11;
+            break;
+        case BR_MISP_RETIRED_COND_NTAKEN:
+            config->evt_num = 0xC5;
+            config->umask = 0x10;
             break;
         case HW_INTERRUPTS_RECEIVED:
             //   HW_INTERRUPTS.RECEIVED: Counts the number of hardware interruptions received by the
@@ -218,8 +228,20 @@ int pfc_configure(void)
     err |= pfc_write(2, &config, 1, 1);
     CHECK_ERR("pfc_configure");
 
+    // // #3: Fuzzing feedback
+    // err |= get_pfc_config_by_name(MISPREDICTION_RECOVERY_CYCLES, &config);
+    // CHECK_ERR("pfc_configure");
+    // err |= pfc_write(3, &config, 1, 1);
+    // CHECK_ERR("pfc_configure");
+    
     // #3: Fuzzing feedback
-    err |= get_pfc_config_by_name(MISPREDICTION_RECOVERY_CYCLES, &config);
+    // err |= get_pfc_config_by_name(BR_MISP_RETIRED_COND, &config);
+    // CHECK_ERR("pfc_configure");
+    // err |= pfc_write(3, &config, 1, 1);
+    // CHECK_ERR("pfc_configure");
+    
+    // #3: Fuzzing feedback
+    err |= get_pfc_config_by_name(BR_MISP_RETIRED_COND_NTAKEN, &config);
     CHECK_ERR("pfc_configure");
     err |= pfc_write(3, &config, 1, 1);
     CHECK_ERR("pfc_configure");

@@ -33,6 +33,9 @@
 
 uint8_t *loaded_test_case_entry = NULL; // global
 
+#define MWAIT_MEMORY_OFFSET (64 * 21)
+ __attribute__((aligned(4096))) char mwait_memory_area[4096 * 32];
+
 static int load_section_main(void);
 static int load_section(int segment_id);
 static tc_symbol_entry_t *get_section_macros_start(uint64_t section_id);
@@ -43,6 +46,7 @@ static inline void prologue(void);
 static inline void epilogue(void);
 static void main_segment_template(void);
 static void main_segment_template_dbg_gpr(void);
+static void main_segment_template_mwait_mode(void);
 
 // =================================================================================================
 // Code Loader
@@ -74,7 +78,7 @@ static int load_section(int section_id)
 
     return 0;
 }
-
+// NOTE: loads from template & testcase into sandbox->code.
 static int load_section_main(void)
 {
     int err = 0;
@@ -92,8 +96,12 @@ static int load_section_main(void)
     loaded_test_case_entry = NULL;
 
     // select a template based on the debug mode
-    uint8_t *src = (dbg_gpr_mode) ? (uint8_t *)main_segment_template_dbg_gpr
-                                  : (uint8_t *)main_segment_template;
+    uint8_t *src =  (uint8_t *)main_segment_template;
+    if (dbg_gpr_mode)
+        //TODO: should be also split here
+        src =  (uint8_t *)main_segment_template_dbg_gpr;
+    else if(mwait_reset_mode)
+        src = (uint8_t *)main_segment_template_mwait_mode;
 
     // skip instructions inserted by the compiler and start at the TEMPLATE_START marker
     for (;; src_cursor++) {
@@ -181,6 +189,8 @@ static tc_symbol_entry_t *get_section_macros_start(uint64_t section_id)
     return entry;
 }
 
+// NOTE: here it copies from the testcase into sandbox->code (would maybe need to hold testcase also for the test & context)
+
 /// @brief Expand a section and its macros into destination buffers
 /// @param[in] section_id ID of the section to expand
 /// @param[in] dest Destination address for the expanded section code
@@ -239,6 +249,8 @@ static int64_t expand_section(uint64_t section_id, uint8_t *dest, uint8_t *macro
         // if we're done with macros in this section, set the macro pointer to NULL
         if (macro->owner != section_id)
             macro = NULL;
+
+
     }
 
     // ensure that we did not have an overrun
@@ -246,6 +258,20 @@ static int64_t expand_section(uint64_t section_id, uint8_t *dest, uint8_t *macro
 
     *size_section = dest_cursor;
     *size_macros = macros_cursor;
+
+    //copy the indirect dispatch table
+    size_t dispatch_table_size = test_case->metadata[section_id].reserved;
+    uint8_t *dispatch_table = test_case->dispatch_table[section_id].code;
+
+    dest_cursor = 0;
+    for (src_cursor = 0; src_cursor < dispatch_table_size; src_cursor++, dest_cursor++) 
+    {
+        // if a byte is *not* a macro placeholder, just copy it
+        //sandbox->data[section_id].dispatch_table[dest_cursor] = dispatch_table[src_cursor];
+        // TODO: update this.
+        sandbox->data[section_id].dispatch_table[dest_cursor] = sandbox->data[section_id].dispatch_table[dest_cursor];
+        //TODO: maybe need to adjust pointers :) (if rip is changed)
+    }
     return 0;
 }
 
@@ -384,7 +410,29 @@ static void main_segment_template(void)
 {
     asm volatile(".quad " xstr(TEMPLATE_START));
     prologue();
+    SET_REGISTER_FROM_INPUT();
+    PIPELINE_RESET();
 
+    // test case placeholder
+    asm volatile("\nlfence\n");
+    asm volatile(".quad " xstr(TEMPLATE_INSERT_TC) "\n");
+    asm volatile("\nmfence\n");
+
+    // fault handler
+    asm_volatile_intel(""
+                       "jmp 1f\n"
+                       ".quad " xstr(TEMPLATE_DEFAULT_EXCEPTION_LANDING) "\n"
+                                                                         "1:nop; nop; nop\n");
+
+    epilogue();
+    asm volatile(".quad " xstr(TEMPLATE_END));
+}
+
+static void main_segment_template_mwait_mode(void)
+{
+    asm volatile(".quad " xstr(TEMPLATE_START));
+    prologue();
+    ENABLE_MWAIT(mwait_memory_area+MWAIT_MEMORY_OFFSET, 50000000); 
     SET_REGISTER_FROM_INPUT();
     PIPELINE_RESET();
 
@@ -410,7 +458,6 @@ static void main_segment_template_dbg_gpr(void)
 
     SET_REGISTER_FROM_INPUT();
     PIPELINE_RESET();
-
     // test case placeholder
     asm volatile("\nlfence\n");
     asm volatile(".quad " xstr(TEMPLATE_INSERT_TC) "\n");

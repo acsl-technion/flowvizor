@@ -1,10 +1,10 @@
 .intel_syntax noprefix
 .test_case_enter:
 .section .data.main
+.macro.measurement_start: nop qword ptr [rax + 0xff]
 lfence
-
 # reduce the entropy of rax
-and rax, 0b111111000000
+and rax, 0b111111000000 # instrumentation
 
 # delay the cond. jump
 lea rbx, qword ptr [rbx + rax + 1]
@@ -29,8 +29,9 @@ je .l1  # misprediction
 jmp .l2
 .l1:
     # rbx == 0
-    #mov rax, qword ptr [r14 + 64]
+    mov rax, qword ptr [r14 + 64]
 .l2:
 mfence
-
+.exit_0:
+.macro.measurement_end: nop qword ptr [rax + 0xff]
 .test_case_exit:

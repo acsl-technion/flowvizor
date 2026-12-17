@@ -21,8 +21,8 @@ class InstructionSet(InstructionSetAbstract):
         "FLAGS": OT.FLAGS,
         "COND": OT.COND,
     }
-    instructions: List[InstructionSpec]
-    instruction_unfiltered: List[InstructionSpec]
+    instructions: List[InstructionSpec] # EXPLAIN: result after filter
+    instruction_unfiltered: List[InstructionSpec] # EXPLAIN: all instructions from the file, before filtering
 
     def __init__(self, filename: str, include_categories=None):
         self.instructions: List[InstructionSpec] = []
@@ -79,7 +79,7 @@ class InstructionSet(InstructionSetAbstract):
             # allowlist has priority over blocklists
             if spec.name in CONF.instruction_allowlist:
                 return True
-
+        
             if include_categories and spec.category not in include_categories:
                 return False
 
@@ -93,6 +93,9 @@ class InstructionSet(InstructionSetAbstract):
 
             for implicit_operand in spec.implicit_operands:
                 assert implicit_operand.type != OT.LABEL  # I know no such instructions
+                # NOTE: this filters calls from being used. # disabled for now --- put it for now hardcoded
+                if spec.name == "call":
+                    continue
                 if implicit_operand.type == OT.MEM \
                         and implicit_operand.values[0] in register_blocklist:
                     return False
@@ -106,6 +109,8 @@ class InstructionSet(InstructionSetAbstract):
         skip_list = []
         register_blocklist = set(CONF.register_blocklist) - set(CONF.register_allowlist)
 
+
+        # NOTE: here it removes the unsupported operands
         for s in self.instructions:
             # Unsupported instructions
             if not is_supported(s):
@@ -141,8 +146,10 @@ class InstructionSet(InstructionSetAbstract):
             if inst.control_flow:
                 if inst.category == "BASE-UNCOND_BR":
                     self.has_unconditional_branch = True
-                else:
+                elif inst.category == "BASE-COND_BR":
                     self.has_conditional_branch = True
+                elif inst.category == "BASE-UNCOND_BR-INDIRECT":
+                    self.has_indirect_branch = True
             elif inst.has_mem_operand:
                 if inst.has_write:
                     self.has_writes = True

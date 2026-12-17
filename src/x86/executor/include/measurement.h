@@ -16,16 +16,18 @@
 #define STATUS_STARTED       1
 #define STATUS_ENDED         2
 
+//8 bytes
 typedef struct measurement_status {
     uint8_t measurement_state;
     uint8_t reserved[3];
     uint32_t smi_count;
 } __attribute__((packed)) measurement_status_t;
 
+// 8+40+8 = 56 bytes
 typedef struct Measurement {
-    uint64_t htrace[HTRACE_WIDTH];
-    uint64_t pfc_reading[NUM_PFC];
-    measurement_status_t status;
+    uint64_t htrace[HTRACE_WIDTH];//8
+    uint64_t pfc_reading[NUM_PFC]; //8 *5
+    measurement_status_t status; //8
 } __attribute__((packed)) measurement_t;
 
 extern measurement_t *measurements;

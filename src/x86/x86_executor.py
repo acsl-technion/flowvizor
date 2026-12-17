@@ -138,7 +138,6 @@ def read_trace(
 
             # parse the output
             for line in lines:
-                # print(rep_id, input_id, line)
                 # skip empty lines
                 if not line:
                     continue
@@ -216,6 +215,9 @@ class X86Executor(Executor):
         self.target_desc = X86TargetDesc()
         self.ignore_list = set()
 
+        self.mwait_reset_mode = getattr(CONF, 'x86_executor_enable_mwait_reset', False) # NOTE: added here, not the smartest way
+        self.reset_on_start_of_round_mode = getattr(CONF, 'x86_executor_enable_reset_on_start_of_round', True)
+        self.mwait_length = getattr(CONF, 'x86_executor_mwait_duration_length', 0)
         # Check the execution environment:
         if is_smt_enabled() and not enable_mismatch_check_mode:
             self.LOG.warning("executor", "SMT is on! You may experience false positives.")
@@ -296,6 +298,16 @@ class X86Executor(Executor):
         # enable mismatch check mode if requested
         km_write("1" if self.mismatch_check_mode else "0", "/sys/x86_executor/enable_dbg_gpr_mode")
 
+        #enable/disable mwait reset if needed
+
+        km_write("1" if self.mwait_reset_mode else "0", "/sys/x86_executor/enable_mwait_reset_mode")
+    
+        km_write("1" if self.reset_on_start_of_round_mode else "0", "/sys/x86_executor/enable_reset_on_start_of_round_mode")
+
+        if(CONF.mwait_evaluation):
+            km_write(self.mwait_length if self.mwait_length else -1, "/sys/x86_executor/set_mwait_reset_length")
+            km_write(CONF.mwait_evaluation_reset_before_input_idx, "/sys/x86_executor/set_mwait_evaluation_reset_before_input_idx")
+        
         # write the test case to the kernel module
         self.__write_test_case(test_case)
         self.curr_test_case = test_case
@@ -330,13 +342,11 @@ class X86Executor(Executor):
             function_symbols = [s for s in test_case.symbol_table if s[2] == 0]
             macro_symbols = [s for s in test_case.symbol_table if s[2] != 0]
             for aid, s_offset, s_id, arg in sorted(function_symbols, key=lambda s: s.arg):
-                # print("function", s_id, aid, s_offset, arg)
                 f.write((aid).to_bytes(8, byteorder='little'))
                 f.write((s_offset).to_bytes(8, byteorder='little'))
                 f.write((s_id).to_bytes(8, byteorder='little'))
                 f.write((arg).to_bytes(8, byteorder='little'))
             for aid, s_offset, s_id, arg in sorted(macro_symbols, key=lambda s: (s.aid, s.offset)):
-                # print("macro", aid, s_offset, s_id, arg)
                 f.write((aid).to_bytes(8, byteorder='little'))
                 f.write((s_offset).to_bytes(8, byteorder='little'))
                 f.write((s_id).to_bytes(8, byteorder='little'))
@@ -345,20 +355,19 @@ class X86Executor(Executor):
             # section metadata
             for actor in actors:
                 assert actor.elf_section is not None
-                # print("section\n")
                 f.write((actor.id_).to_bytes(8, byteorder='little'))
                 f.write((actor.elf_section.size).to_bytes(8, byteorder='little'))
-                f.write((0).to_bytes(8, byteorder='little'))
+                # reserved section
+                f.write((0).to_bytes(8, byteorder='little')) # TODO: change this to the size of indirect table
+
 
             # code
             with open(test_case.obj_path, 'rb') as bin_file:
                 for actor in actors:
                     bin_file.seek(actor.elf_section.offset)  # type: ignore
                     code = bin_file.read(actor.elf_section.size)  # type: ignore
-                    # print(code, actor.elf_section.size)
                     f.write(code)
-
-            # print(test_case.obj_path, f.tell())
+                    # TODO: build dispatch indirect table (need to translate label to offsets)
 
     # ==============================================================================================
     # Interface: Test Case Tracing
@@ -390,9 +399,9 @@ class X86Executor(Executor):
         # TODO: that's a quick-and-dirty optimization to reduce the number of KM calls;
         # it should be rewritten
         if n_reps % 5 == 0 and n_inputs < 1000:
-            self.__write_inputs(inputs * 5)
+            self.__write_inputs(inputs * 5, round_length = n_inputs)
         else:
-            self.__write_inputs(inputs)
+            self.__write_inputs(inputs, round_length = n_inputs)
 
         # Call the kernel module and read traces
         # Note: read_trace may raise HardwareTracingError, which will be propagated to the caller
@@ -411,6 +420,7 @@ class X86Executor(Executor):
                 for rep_id in range(n_reps):
                     # Zero-out traces for ignored inputs
                     if input_id in self.ignore_list:
+                        raise Exception("Should not reach this")
                         all_traces[input_id][rep_id] = 0
                         continue
 
@@ -426,7 +436,7 @@ class X86Executor(Executor):
             traces.append(HTrace(trace_list=trace_list, perf_counters=perf_counters))
         return traces
 
-    def __write_inputs(self, inputs: List[Input]):
+    def __write_inputs(self, inputs: List[Input], round_length: int = 0):
         with open('/sys/x86_executor/inputs', 'wb') as f:
             # header
             f.write((len(inputs[0])).to_bytes(8, byteorder='little'))  # number of actors
@@ -446,6 +456,10 @@ class X86Executor(Executor):
         with open('/sys/x86_executor/inputs', 'r') as f:
             if f.readline() != '1\n':
                 self.LOG.error("Failure loading inputs!", print_tb=True)
+
+        # write the size of the round - for using reset in start of inputs round (even if the inputs are concatenated)
+        km_write(round_length, '/sys/x86_executor/experiment_round_length')
+
 
 
 # ==================================================================================================

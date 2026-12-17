@@ -13,6 +13,7 @@ from .interfaces import *
 from .fuzzer import *
 from .factory import *
 from .config import *
+from .helpers import *
 
 from .x86 import *
 

@@ -103,9 +103,11 @@ _option_values = {
         "BASE-INTERRUPT",
         # "BASE-ROTATE",      # Unknown bug in Unicorn - emulated incorrectly
         # "BASE-SHIFT",       # Unknown bug in Unicorn - emulated incorrectly
-        # "BASE-UNCOND_BR",   # Not supported: Complex control flow
-        # "BASE-CALL",        # Not supported: Complex control flow
-        # "BASE-RET",         # Not supported: Complex control flow
+        "BASE-UNCOND_BR",   # Not supported: Complex control flow
+        "BASE-UNCOND_BR-INDIRECT",   # Not supported: Complex control flow
+
+        "BASE-CALL",        # Not supported: Complex control flow
+        "BASE-RET",         # Not supported: Complex control flow
         # "BASE-SEGOP",       # Not supported: System instructions
         # "BASE-IO",          # Not supported: System instructions
         # "BASE-IOSTRINGOP",  # Not supported: System instructions
@@ -147,6 +149,10 @@ _option_values = {
         "VTX-VTX",
         "XSAVE-XSAVE",
     ],
+    'security_premitives': [
+        'IBPB',
+        'IBHF',
+    ],
 }
 
 # by default, we always handle page faults
@@ -171,15 +177,18 @@ executor: str = try_get_cpu_vendor()
 instruction_categories: List[str] = ["BASE-BINARY", "BASE-BITBYTE", "BASE-COND_BR"]
 """ instruction_categories: a default list of tested instruction categories """
 
+security_premitives: List[str] = []
+""" security_premitives: a default list of security premitives to test """
+
 _buggy_instructions: List[str] = [
     "sti",  # enables interrupts
     "cli",  # disables interrupts; blocked just in case
     "xlat",  # requires support of segment registers
     "xlatb",  # requires support of segment registers
     "cmpxchg8b",  # known bug: doesn't execute the mem. access hook
-    "lock cmpxchg8b",  # https://github.com/unicorn-engine/unicorn/issues/990
+    # "lock cmpxchg8b",  # https://github.com/unicorn-engine/unicorn/issues/990 - already fixed
     "cmpxchg16b",  # known bug: doesn't execute the mem. access hook
-    "lock cmpxchg16b",  # https://github.com/unicorn-engine/unicorn/issues/990
+    # "lock cmpxchg16b",  # https://github.com/unicorn-engine/unicorn/issues/990 - already fixed
     "cpuid",  # causes false positives: the model and the CPU will likely have different values
     "cmpps",  # causes crash
     "cmpss",  # causes crash
@@ -202,7 +211,8 @@ instruction_blocklist: List[str] = [
     "encls", "vmxon", "stgi", "skinit", "ldmxcsr", "stmxcsr",
 
     # - not supported
-    "lfence", "mfence", "sfence", "clflush", "clflushopt",
+    "lfence", "mfence", "sfence", "clflushopt",
+    # "clflush" - let's try this
 
     # - under construction
     # -- trigger FPVI (we have neither a contract nor an instrumentation for it yet)

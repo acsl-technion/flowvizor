@@ -75,7 +75,7 @@ def quick_and_dirty_mode(executor: X86Executor) -> Generator[None, None, None]:
     Context manager that enables us to use quick and dirty mode in the form of `with` statement
     """
     try:
-        executor.set_quick_and_dirty(True)
+        executor.set_quick_and_dirty(False)
         yield
     finally:
         executor.set_quick_and_dirty(False)
@@ -86,16 +86,40 @@ def create_fenced_test_case(test_case: TestCase, fenced_name: str, asm_parser) -
         with open(fenced_name, 'w') as fenced_asm:
             started = False
             for line in f:
+                if "lea rbp, qword ptr [rip + 6]" in line:
+                    line = line.replace("[rip + 6]", "[rip + 21]")
                 fenced_asm.write(line + '\n')
                 line = line.strip().lower()
-                if line == '.test_case_enter:':
+                if line == '.test_case_enter:':  #NOTE: making sure there isn't any instruction immediately after
                     started = True
                     continue
                 if not started:
                     continue
-                if line and line[0] not in ["#", ".", "j"] \
+                if '.test_case_exit:' in line:
+                    break
+                #NOTE: loop was missing. probably better to just check for all terminators as well. 
+                # if line and line[0] not in ["#", ".", "j"] \
+                #         and "loop" not in line \ 
+                #         and "ret" not in line \
+                #         and "macro" not in line:
+                #     fenced_asm.write('lfence\n')
+                """
+                BUG:
+                for making sure the traces doesn't contain speculation
+                we want that every memory access is preceded and maybe proceeded by an lfence.
+                but this is not the case here. (as we do so only inside blocks) - and the first instruction in the block is affected.
+                """
+                # NOTE: added patch to indirect call to serve as a terminator
+                #NOTE: I think that lfence should be also after . (As we want it to be before targets of branches)
+                if line and line[0] not in ["#", "j"] \
                         and "loop" not in line \
+                        and "call qword ptr" not in line \
+                        and "section" not in line \
+                        and "ret" not in line \
+                        and "function"not in line \
+                        and "syntax" not in line \
                         and "macro" not in line:
+                    
                     fenced_asm.write('lfence\n')
     fenced_test_case = asm_parser.parse_file(fenced_name)
     return fenced_test_case
@@ -112,9 +136,9 @@ class X86Fuzzer(FuzzerGeneric):
         update_instruction_list()
 
     def _start(self, num_test_cases: int, num_inputs: int, timeout: int, nonstop: bool,
-               save_violations: bool) -> bool:
+               save_violations: bool, tests_dir: str, generate_mode: bool, debug_predictor: bool) -> bool:
         check_instruction_list(self.instruction_set)
-        return super()._start(num_test_cases, num_inputs, timeout, nonstop, save_violations)
+        return super()._start(num_test_cases, num_inputs, timeout, nonstop, save_violations, tests_dir, generate_mode, debug_predictor)
 
     def filter(self, test_case: TestCase, inputs: List[Input]) -> bool:
         """
@@ -131,15 +155,17 @@ class X86Fuzzer(FuzzerGeneric):
 
         # Number of repetitions for each input
         reps = CONF.executor_filtering_repetitions
-
         # Enable quick and dirty mode to speed up the process
         with quick_and_dirty_mode(self.executor):
             # Collect hardware traces for the test case
+            self.LOG.is_in_spec_filtering = True
             try:
                 self.executor.load_test_case(test_case)
                 org_htraces = self.executor.trace_test_case(inputs, reps)
             except HardwareTracingError:
+                self.LOG.is_in_spec_filtering = False
                 return True
+            self.LOG.is_in_spec_filtering = False
 
             # 1. Speculation filter:
             # Execute on the test case on the HW and monitor PFCs
@@ -160,13 +186,18 @@ class X86Fuzzer(FuzzerGeneric):
             # Check if any of the htraces contain a speculative cache eviction
             # for this create a fenced version of the test case and collect traces for it
             if CONF.enable_observation_filter:
+                print("hola")
+                self.LOG.is_in_obs_filtering = True
                 fenced = tempfile.NamedTemporaryFile(delete=False)
+                print(fenced.name)
                 fenced_test_case = create_fenced_test_case(test_case, fenced.name, self.asm_parser)
                 try:
                     self.executor.load_test_case(fenced_test_case)
                     fenced_htraces = self.executor.trace_test_case(inputs, reps)
                 except HardwareTracingError:
+                    self.LOG.is_in_obs_filtering = False
                     return True
+                self.LOG.is_in_obs_filtering = False
                 os.remove(fenced.name)
 
                 traces_match = True
@@ -177,7 +208,6 @@ class X86Fuzzer(FuzzerGeneric):
                 if traces_match:
                     STAT.observ_filter += 1
                     return True
-
             return False
 
 

@@ -4,11 +4,15 @@ File: Fuzzing Orchestration
 Copyright (C) Microsoft Corporation
 SPDX-License-Identifier: MIT
 """
+import random
 import shutil
 from pathlib import Path
 from datetime import datetime
+import tempfile
 from typing import Optional, List, Callable, Tuple
 import copy
+import os
+
 
 from . import factory
 from .interfaces import Fuzzer, CTrace, HTrace, Input, Violation, TestCase, \
@@ -17,7 +21,9 @@ from .interfaces import Fuzzer, CTrace, HTrace, Input, Violation, TestCase, \
 from .isa_loader import InstructionSet
 from .config import CONF
 from .util import Logger, STAT, pretty_htrace
-
+import atexit
+from .helpers import PROF
+from .generator import ConfigurableGenerator
 
 class TracingArguments:
     """
@@ -101,27 +107,44 @@ class FuzzerGeneric(Fuzzer):
         self.arch_model = factory.get_model(self.arch_executor.read_base_addresses(), True)
 
     def start_random(self, num_test_cases: int, num_inputs: int, timeout: int, nonstop: bool,
-                     save_violations: bool) -> bool:
+                     save_violations: bool, tests_dir: str, generate_mode: bool, debug_predictor) -> bool:
         self.initialize_modules()
         self.generation_function = self.generator.create_test_case
-        return self._start(num_test_cases, num_inputs, timeout, nonstop, save_violations)
+        return self._start(num_test_cases, num_inputs, timeout, nonstop, save_violations, tests_dir, generate_mode, debug_predictor)
 
     def start_from_template(self, num_test_cases: int, num_inputs: int, timeout: int, nonstop: bool,
                             save_violations: bool) -> bool:
         self.initialize_modules()
         self.generation_function = self.generator.create_test_case_from_template
-        return self._start(num_test_cases, num_inputs, timeout, nonstop, save_violations)
+        return self._start(num_test_cases, num_inputs, timeout, nonstop, save_violations, None, False, False)
 
     def start_from_asm(self, num_test_cases: int, num_inputs: int, timeout: int, nonstop: bool,
-                       save_violations: bool) -> bool:
+                       save_violations: bool, debug_predictor: bool) -> bool:
         self.initialize_modules()
         self.generation_function = self.asm_parser.parse_file
-        return self._start(num_test_cases, num_inputs, timeout, nonstop, save_violations)
+        return self._start(num_test_cases, num_inputs, timeout, nonstop, save_violations, None, False, debug_predictor)
 
     def _start(self, num_test_cases: int, num_inputs: int, timeout: int, nonstop: bool,
-               save_violations: bool) -> bool:
+               save_violations: bool, tests_dir: str, generate_mode: bool, debug_predictor: bool) -> bool:
         start_time = datetime.today()
         self.LOG.fuzzer_start(num_test_cases, start_time)
+        if debug_predictor:
+            CONF.dbg_predictor = True
+            self.LOG.dbg_model = True
+
+        # check if provided a directory with all the tests
+        if tests_dir:
+            tests_dir = tests_dir.rstrip('/')
+            tests_dir_list = sorted(os.listdir(tests_dir))
+            num_test_cases = len(tests_dir_list)
+            test_paths = [tests_dir + "/" + dir + "/program.asm" for dir in tests_dir_list]
+            inputs_paths = [[tests_dir + "/" + dir + "/" + f for f in sorted(os.listdir(tests_dir + "/" + dir)) if f.endswith(".bin")] for dir in tests_dir_list]    
+        if PROF.enable:
+            atexit.register(PROF.report)
+        # bau.int2ba = PROF.timed("int2ba")(bau.int2ba)
+
+        # NOTE: patch to handle the second mwait to the executor.
+        # Inform the executor about the number of inputs 
 
         for i in range(num_test_cases):
             self.LOG.fuzzer_start_round(i)
@@ -132,8 +155,16 @@ class FuzzerGeneric(Fuzzer):
                 if (now - start_time).total_seconds() > timeout:
                     self.LOG.fuzzer_timeout()
                     break
+            
+            # If provided tests dir, no need to generate tests 
+            if tests_dir:   
+                self.existing_test_case = test_paths[i]
+                # # Set the logger's out file to a fresh logfile
+                logfile = os.path.join(self.work_dir, f"tc{i}_raw.txt")
+                self.LOG.current_out_file = logfile
+                self.generation_function = self.asm_parser.parse_file
 
-            # Generate a test case
+    
             test_case: TestCase = self.generation_function(self.existing_test_case)
             self.input_gen.n_actors = len(test_case.actors)
             STAT.test_cases += 1
@@ -142,16 +173,64 @@ class FuzzerGeneric(Fuzzer):
             inputs: List[Input]
             if self.input_paths:
                 inputs = self.input_gen.load(self.input_paths)
+            elif tests_dir:
+                inputs = self.input_gen.load(inputs_paths[i])
+                # inputs = inputs[:num_inputs]
             else:
                 inputs = self.input_gen.generate(num_inputs)
             STAT.num_inputs += len(inputs) * CONF.inputs_per_class
 
+            if generate_mode:
+                # create testcase dir
+                test_case_dir = self.work_dir + "/tc" + str(i)
+                try:
+                    Path(test_case_dir).mkdir(exist_ok=True)
+                except FileExistsError:
+                    self.LOG.error(f"Directory '{test_case_dir}' couldn't be created!\n")
+
+                # store testcase
+                test_case_path = f"{test_case_dir}/program.asm"
+                if isinstance(self.generator, ConfigurableGenerator):
+                    self.generator.printer.print(test_case, test_case_path)
+
+                # store inputs
+                for j, input_ in enumerate(inputs):
+                    input_.save(f"{test_case_dir}/input_{j:04}.bin")
+
+                continue          
+
             # Check if the test case is useful
             if self.filter(test_case, inputs):
                 continue
+            
+            if CONF.model_only:
+                self.model.load_test_case(test_case)
+                self.LOG.start_time_model = datetime.today()
+                self.model.trace_test_case(inputs, CONF.model_max_nesting)
+                self.LOG.end_time_model = datetime.today()
+                continue
+
+            if CONF.executor_only: 
+                self.executor.inform_current_path_start(False)
+                n_reps = CONF.executor_sample_sizes[0]    
+                self.executor.load_test_case(test_case)
+                sandbox_base, code_base = self.executor.read_base_addresses()
+                try:
+                    htraces = self.executor.trace_test_case(inputs, n_reps)
+                except HardwareTracingError:
+                    return [], [], []
+                assert len(htraces) == len(inputs)
+
+                # DBG
+                if self.LOG.dbg_executor_raw:
+                    self.LOG.trc_fuzzer_dump_traces(None, inputs, htraces, self.reference_htraces, None, -1, n_reps)    # model related params don't mattter
+                continue
+
 
             # Fuzz the test case
             violation = self.fuzzing_round(test_case, inputs)
+            self.model.inform_current_path_start(False)
+            self.executor.inform_current_path_start(False) # As you start use them all in first path.
 
             if violation:
                 self.LOG.fuzzer_report_violations(violation, self.model)
@@ -214,9 +293,17 @@ class FuzzerGeneric(Fuzzer):
         if ignore_list:
             self.executor.set_ignore_list(ignore_list)
 
+        # Turn on only when it's reproducing meaning (inputs_per_class==1)
+        self.model.inform_current_path_start(CONF.inputs_per_class == 1)
+        self.executor.inform_current_path_start(True) # As you start use them all in first path.
+
         # 1. Fast path: Collect traces with minimal nesting and repetitions
         args.inputs, args.ctraces = self._boost_inputs(inputs, start_nesting)
+        # self.executor.extend_ignore_list([0, (len(args.inputs))//2])  # reset ignore list for the new inputs
+
         violations, args.ctraces, htraces = self._collect_traces(args)
+        self.LOG.trc_fuzzer_dump_traces(self.model, args.inputs, htraces,
+                                                self.reference_htraces, args.ctraces, start_nesting)
         if not violations:
             STAT.fast_path += 1
             return None
@@ -226,7 +313,7 @@ class FuzzerGeneric(Fuzzer):
         # 2. Slow path: Go through potential sources of false violations in the fast path,
         #    and check them one at a time, starting with the most likely ones
         self.LOG.fuzzer_slow_path()
-
+    
         # 2.1 FP might appear because the model did not go deep enough into nested speculation.
         #     To remove such FPs, we re-run the model tracing with max nesting. As taints depend on
         #     contract traces, we also have to re-boost the inputs, and re-collect hardware traces
@@ -244,16 +331,27 @@ class FuzzerGeneric(Fuzzer):
         #     the violation is still present
         if CONF.enable_fast_path_model:
             args.fast_boosting = False
-
+                    # Turn on only when it's reproducing meaning (inputs_per_class==1)
+            self.model.inform_current_path_start(True)
+            self.executor.inform_current_path_start(True)
             full_ctraces = self.model.trace_test_case(args.inputs, end_nesting)
-            if full_ctraces != args.ctraces:
+            if full_ctraces != args.ctraces: # NOTE IMPORTANT: Could be a reason for bugs (not the same context as the original)
+                for i, second_part in enumerate(zip(full_ctraces, args.ctraces)):
+                    new,old = second_part
+                    if new != old:
+                        self.LOG.warning("fuzzer", f"Fast path contract trace {i} does not match "
+                                                   f"the full trace: {new} != {old}")
                 # notify the user about the mismatch
                 self.LOG.warning("fuzzer", "Fast path contract traces do not match the full traces")
                 if self.work_dir and not CONF._no_generation:
                     self.LOG.warning("fuzzer", f"Storing the bug into {self.work_dir}/bugs/")
                     self._store_violation_artifact(test_case, violations[0],
                                                    f"{self.work_dir}/bugs/")
+                # If there was a mistake in contracts, we should reset the ignore list of the executor
 
+                # ============= suggested bug fix =============
+                self.executor.set_ignore_list([]) # BUGFIX: relevant not only for contracts the depends on the location in round, but also for other uses.
+                # =============================================
                 # re-run the experiment with the full contract traces
                 violations, args.ctraces, _ = self._collect_traces(args)
                 if not violations:
@@ -262,7 +360,6 @@ class FuzzerGeneric(Fuzzer):
 
         # At this point, we can be confident in contract traces, so we can start reusing them
         args.reuse_ctraces = True
-
         # 2.3 FP might appear because of interference between inputs. To remove such FPs, we
         #     use the priming test where we swap inputs that caused the violation with each other
         if CONF.enable_priming:
@@ -275,6 +372,7 @@ class FuzzerGeneric(Fuzzer):
 
         # 2.4 FP might appear because we experienced noise. Retry the experiment with a larger
         #     sample size to reduce the impact of noise
+
         for n_reps in CONF.executor_sample_sizes[1:]:
             self.LOG.fuzzer_sample_size_increase(n_reps)
             args.n_reps = n_reps
@@ -300,15 +398,36 @@ class FuzzerGeneric(Fuzzer):
         # 2.5 FP might appear because of a mismatch between the model and the executor.
         # Such cases are rare, hence we check for them last.
         # To remove such FPs, we check if the violation is caused by an architectural mismatch
+
         if self.is_architectural_mismatch(test_case, violations[0]):
             if self.work_dir and not CONF._no_generation:
                 self.LOG.warning("fuzzer", f"Storing the bug into {self.work_dir}/bugs/")
                 self._store_violation_artifact(test_case, violations[0], f"{self.work_dir}/bugs/")
             return None
+        
+        #2.6 FP might appear because of a transient predictor update we couldn't simulate.
+        #so now checking if the violation could be caused by this behavior.
+        if self.model.is_speculative_contract and CONF.perform_speculative_updates_check:
+            # check if the violation is caused by a transient update
+            self.model.allow_speculative_updates = True
+            args.reuse_ctraces = False
+            print("Checking for transient updates...")
+            full_ctraces = self.model.trace_test_case(args.inputs, end_nesting)
+            # Do not use this anymore
+            self.model.allow_speculative_updates = False
+
+            violations = self.analyser.filter_violations(args.inputs, full_ctraces, htraces)
+            if not violations:
+                self.LOG.warning("fuzzer", f"testcase was thrown because of a transient update")
+                # TODO: print which violating inputs were affected by the transient update 
+                return None
+            
+
 
         # Violation survived all checks. Report it
         self.LOG.trc_fuzzer_dump_traces(self.model, args.inputs, htraces, self.reference_htraces,
                                         args.ctraces, end_nesting)
+
         return violations[0]
 
     def _collect_traces(
@@ -338,7 +457,7 @@ class FuzzerGeneric(Fuzzer):
             # records same ctrace for all members of the same input class
             ctraces = args.ctraces * CONF.inputs_per_class
         else:
-            # compute ctraces separately for every boosted input
+            # compute ctraces separately for every boosted input # for every bootsed only?
             ctraces = self.model.trace_test_case(args.inputs, args.model_nesting)
         assert len(ctraces) == len(args.inputs)
 
@@ -398,7 +517,6 @@ class FuzzerGeneric(Fuzzer):
         boosted_inputs = list(inputs)  # make a copy
         for _ in range(CONF.inputs_per_class - 1):
             boosted_inputs += self.input_gen.extend_equivalence_classes(inputs, taints)
-
         assert len(inputs) == len(ctraces)
         return boosted_inputs, ctraces
 
@@ -507,17 +625,61 @@ class FuzzerGeneric(Fuzzer):
     # Single-stage interfaces
     def generate_test_batch(self, program_generator_seed: int, num_test_cases: int, num_inputs: int,
                             permit_overwrite: bool):
+        # Needed to intialize the modules of the fuzzer to have a generator
+        self.initialize_modules()
+        #
         self.LOG.fuzzer_start(0, datetime.today())
+        self.generation_function = self.generator.create_test_case
 
         # prepare for generation
         STAT.test_cases = num_test_cases
         CONF.program_generator_seed = program_generator_seed
         program_gen = factory.get_program_generator(self.instruction_set,
                                                     CONF.program_generator_seed)
-        input_gen = factory.get_input_generator(CONF.input_gen_seed)
 
+        input_gen = factory.get_input_generator(CONF.input_gen_seed)
         # generate test cases
         Path(self.work_dir).mkdir(exist_ok=True)
+
+        for i in range(0, num_test_cases):
+            test_case_dir = self.work_dir + "/tc" + str(i)
+            try:
+                Path(test_case_dir).mkdir(exist_ok=permit_overwrite)
+            except FileExistsError:
+                self.LOG.error(f"Directory '{test_case_dir}' already exists\n"
+                               "       Use --permit-overwrite to overwrite the test case")
+            
+            # test_case: TestCase = self.generation_function(self.existing_test_case)
+            program_gen.create_test_case(test_case_dir + "/" + "program.asm", True)
+
+            inputs = input_gen.generate(num_inputs)
+            STAT.num_inputs += len(inputs) * CONF.inputs_per_class
+            #HERE: convert inputs to wanted form
+            for j, input_ in enumerate(inputs):
+                input_.save(f"{test_case_dir}/input_{j:04}.bin")
+
+
+        self.LOG.fuzzer_finish()
+
+
+    def generate_test_batch_boosting(self, program_generator_seed: int, num_test_cases: int, num_inputs: int,
+                            permit_overwrite: bool):
+        # Needed to intialize the modules of the fuzzer to have a generator
+        self.initialize_modules()
+        #
+        self.LOG.fuzzer_start(0, datetime.today())
+
+        # prepare for generation
+        STAT.test_cases = num_test_cases
+        CONF.program_generator_seed = program_generator_seed
+        # program_gen = factory.get_program_generator(self.instruction_set,
+        #                                             CONF.program_generator_seed)
+        program_gen = self.generator
+        input_gen = self.input_gen
+        # generate test cases
+        Path(self.work_dir).mkdir(exist_ok=True)
+        
+
         for i in range(0, num_test_cases):
             test_case_dir = self.work_dir + "/tc" + str(i)
             try:
@@ -526,13 +688,43 @@ class FuzzerGeneric(Fuzzer):
                 self.LOG.error(f"Directory '{test_case_dir}' already exists\n"
                                "       Use --permit-overwrite to overwrite the test case")
 
-            program_gen.create_test_case(test_case_dir + "/" + "program.asm", True)
+            test_case = program_gen.create_test_case(test_case_dir + "/" + "program.asm", False)
             inputs = input_gen.generate(num_inputs)
-            for j, input_ in enumerate(inputs):
-                input_.save(f"{test_case_dir}/input{j}.bin")
+            #HERE: convert inputs to wanted form
 
+            n_reps: int = CONF.executor_sample_sizes[0]
+            start_nesting: int = CONF.model_min_nesting if self.model.is_speculative_contract else 1
+            end_nesting: int = CONF.model_max_nesting if self.model.is_speculative_contract else 1
+            assert start_nesting <= end_nesting
+
+            # Create the tracing arguments
+            args = TracingArguments(
+                inputs=inputs,
+                n_reps=n_reps,
+                model_nesting=start_nesting,
+                ctraces=[],
+                record_stats=True,
+                fast_boosting=CONF.enable_fast_path_model,
+                update_ignore_list=True,
+                reuse_ctraces=False,
+                added_htraces=[])
+
+            # 0. Load the test case into the model and executor
+            self.model.load_test_case(test_case)
+            # self.executor.load_test_case(test_case)
+            # if ignore_list:
+                # self.executor.set_ignore_list(ignore_list)
+
+            # Turn on only when it's reproducing meaning (inputs_per_class==1)
+            self.model.inform_current_path_start(CONF.inputs_per_class == 1)
+            # self.executor.inform_current_path_start(True) # As you start use them all in first path.
+
+            # 1. Fast path: Collect traces with minimal nesting and repetitions
+            args.inputs, args.ctraces = self._boost_inputs(inputs, start_nesting)
+            for j, input_ in enumerate(args.inputs):
+                input_.save(f"{test_case_dir}/input_{j:04}.bin")
         self.LOG.fuzzer_finish()
-
+        
     @staticmethod
     def analyse_traces_from_files(ctrace_file: str, htrace_file: str):
         logger = Logger()
@@ -665,6 +857,7 @@ class FuzzerGeneric(Fuzzer):
         # Note: since we simply check the equality of traces, we don't need to invoke the analyser
         for i in range(len(inputs)):
             if model_regs[i] != hardware_regs[i]:
+                print(i, model_regs[i], hardware_regs[i])  # here it's not correct
                 self.LOG.fuzzer_report_architectural_violation(i, hardware_regs[i], model_regs[i])
                 return True
 

@@ -9,6 +9,7 @@
 #include <asm/vmx.h>
 #include <linux/types.h>
 
+
 // =================================================================================================
 // Kernel compatibility
 #ifdef FEAT_CTL_VMX_ENABLED_OUTSIDE_SMX
@@ -34,6 +35,11 @@
 #else
 #error "MSR_FEATURE_CONTROL not defined"
 #endif
+
+#ifndef VMX_BASIC_MEM_TYPE_WB
+#define VMX_BASIC_MEM_TYPE_WB 6
+#endif
+
 
 #ifndef SECONDARY_EXEC_XSAVES
 #define SECONDARY_EXEC_XSAVES SECONDARY_EXEC_ENABLE_XSAVES

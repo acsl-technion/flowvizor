@@ -7,15 +7,21 @@ SPDX-License-Identifier: MIT
 import re
 import numpy as np
 import copy
-from typing import Tuple, Dict, List, Set, NamedTuple, Callable
+from typing import Tuple, Dict, List, Set, NamedTuple, Callable, Any
 
 import unicorn.x86_const as ucc  # type: ignore
 from unicorn import Uc, UcError, UC_MEM_WRITE, UC_ARCH_X86, UC_MODE_64, UC_PROT_READ, \
     UC_PROT_NONE, UC_ERR_WRITE_PROT, UC_ERR_NOMEM, UC_ERR_EXCEPTION, UC_ERR_INSN_INVALID
 
+import capstone as cap
+import capstone.x86 as cap_x86  # type: ignore
+import datetime
+
+from src.x86.bp.predictors import *
+
 from ..interfaces import Input, FlagsOperand, RegisterOperand, MemoryOperand, AgenOperand, \
     TestCase, Instruction, Symbol, SANDBOX_DATA_SIZE, FAULTY_AREA_SIZE, OVERFLOW_PAD_SIZE, \
-    UNDERFLOW_PAD_SIZE, SANDBOX_CODE_SIZE, get_sandbox_addr, ActorPL, InputTaint, CTrace, \
+    UNDERFLOW_PAD_SIZE, SANDBOX_CODE_SIZE, STACK_AREA_SIZE, get_sandbox_addr, ActorPL, InputTaint, CTrace, \
     ActorMode, UnreachableCode, NotSupportedException
 from ..model import UnicornModel, UnicornTracer, UnicornSpec, UnicornSeq, BaseTaintTracker, \
     MacroInterpreter
@@ -90,10 +96,12 @@ class X86MacroInterpreter(MacroInterpreter):
             "landing_g2h": self.macro_landing_g2h,
             "fault_handler": lambda *_: None,
             "set_data_permissions": self.macro_set_data_permissions,
+            "execute_ibpb": self.macro_execute_ibpb,  # placeholder for IBPB execution
+            "execute_ibhf": self.macro_execute_ibhf,  # placeholder for IBHF execution
         }
 
         actor_id = self.model.current_actor.id_
-        macro_offset = address - (self.model.code_start + SANDBOX_CODE_SIZE * actor_id)
+        macro_offset = address - (self.model.code_execution_start + SANDBOX_CODE_SIZE * actor_id)
         macro_args = self._get_macro_args(actor_id, macro_offset)
 
         interpreter_func = macros[macro.operands[0].value.lower()[1:]]
@@ -270,7 +278,18 @@ class X86MacroInterpreter(MacroInterpreter):
         """ Manual setting of data permissions for the actor """
         pass
 
+    def macro_execute_ibpb(self, _: int, __: int, ___: int, ____: int):
+        """
+        Placeholder for IBPB execution manipulation - would be overriden in relevant subclasses.
+        """
+        pass
 
+    def macro_execute_ibhf(self, _: int, __: int, ___: int, ____: int):
+        """
+        Placeholder for IBHF execution manipulation - would be overriden in relevant subclasses.
+        """
+        pass
+    
 class X86VMEmulator:
     """
     Adds the ability to emulate VM guest execution to the Unicorn emulator.
@@ -451,6 +470,7 @@ class X86UnicornSeq(UnicornSeq):
         :param input_: Input object containing the memory and register values for each actor.
         """
 
+        #NOTE: takes only user registers, and also skip reserved bits.
         def patch_flags(flags: np.uint64) -> np.uint64:
             return (flags & np.uint64(2263)) | np.uint64(2)
 
@@ -475,7 +495,11 @@ class X86UnicornSeq(UnicornSeq):
             em.mem_write(get_sandbox_addr(a_base, "faulty"), input_fragment['faulty'].tobytes())
             em.mem_write(get_sandbox_addr(a_base, "gpr"), input_fragment['gpr'].tobytes())
             em.mem_write(get_sandbox_addr(a_base, "simd"), input_fragment['simd'].tobytes())
+        
+            # NOTE: where do we initialize the stack?    ->Here
 
+            em.mem_write(get_sandbox_addr(a_base, "stack_end"), b"\0"* STACK_AREA_SIZE)
+            
             # patch the init values for some of the registers
             gpr_base = get_sandbox_addr(a_base, "gpr")
             em.mem_write(gpr_base + 6 * 8, patch_flags(input_fragment['gpr'][6]).tobytes())  # flags
@@ -500,7 +524,7 @@ class X86UnicornSeq(UnicornSeq):
         # similarly to above, patch reg. values
         em.reg_write(ucc.UC_X86_REG_EFLAGS, int(patch_flags(input_fragment['gpr'][6])))
         em.reg_write(ucc.UC_X86_REG_RSP, self.stack_base)
-        em.reg_write(ucc.UC_X86_REG_RBP, self.stack_base)
+        em.reg_write(ucc.UC_X86_REG_RBP, self.stack_base) # NOTE: why the same?
         em.reg_write(ucc.UC_X86_REG_R14, s_base)
 
         # - initialize SIMD
@@ -608,8 +632,677 @@ class X86UnicornSeq(UnicornSeq):
 class X86UnicornSpec(UnicornSpec, X86UnicornSeq):
     is_speculative_contract: bool = True
 
+def print_and_append(filename, text):
+    with open(filename, "a") as f:
+        f.write(text + "\n")  # Append to file
+    pass
 
-class X86UnicornCond(X86UnicornSpec):
+class X86UnicornIndirectSpec(X86UnicornSpec):
+    """
+    Contract for indirect branch mispredictions.
+    """
+
+    def __init__(self, sandbox_base, code_start, tracer, enable_mismatch_check_mode=False):
+        super().__init__(sandbox_base, code_start, tracer, enable_mismatch_check_mode)
+        self.macro_interpreter = X86MacroInterpreterIndirectPredictors(self)
+    
+    @abstractmethod
+    def reset_predictors(self):
+        """
+        Reset the indirect branch predictors.
+        """
+        pass
+
+class X86MacroInterpreterIndirectPredictors(X86MacroInterpreter):
+    """
+    Adds the ability to use predictors for macro interpretation.
+    """
+
+    def __init__(self, model: X86UnicornIndirectSpec):
+        super().__init__(model)
+
+    def macro_execute_ibpb(self, _: int, __: int, ___: int, ____: int):
+        """
+        Placeholder for IBPB execution manipulation - would be overriden in relevant subclasses.
+        """
+        if not self.model.in_speculation:
+            # Note: maybe change to execute IBPB
+            self.model.reset_predictors()
+
+    def macro_execute_ibhf(self, _: int, __: int, ___: int, ____: int):
+        """
+        Placeholder for IBHF execution manipulation - would be overriden in relevant subclasses.
+        """
+        # NOTE: currently, we do not use IBHF in the model, but it can be implemented
+        pass
+
+
+class X86UnicornIndirect(X86UnicornIndirectSpec):
+    """
+    Contract for indirect branch mispredicitons.
+    Walks through incorrect targets when predictor leads there.
+    """
+    ibp: IndirectCombinedPredictor 
+
+    @staticmethod
+    def speculate_instruction(emulator: Uc, address, size, model: UnicornModel) -> None:
+        
+        # reached max spec. window? skip -
+        if model.curr_nesting > model.nesting:
+            return
+
+        # if the instruction is undefined, Unicorn will return a huge value as size
+        # skip those
+        if size > 15:  #NOTE: 15 bytes is max instr size on Intel
+            return
+
+        # decode the instruction
+        code: bytearray = emulator.mem_read(address, size)
+
+        target, instruction_type = X86UnicornIndirect.decode(emulator, code, address, size) #checks if it's a jmp.
+
+
+        following_instruction_addr = address + size
+        jump_to_following_instruction = (target == following_instruction_addr)
+
+        #don't update on transient paths
+        if instruction_type not in ["indirect", "indirect_call", "other", "conditional-not-taken"]:
+            # update phr
+            model.ibp.update_phr(address, target) # check for pc correctness (if not offest)
+            return
+        
+        if not instruction_type.startswith("indirect"):
+            return
+        
+        #Would update predictor -- 
+        prediction = model.ibp.predict(address, target)
+        # mis-speculation
+
+        need_checkpoint = model.tracer.enable_tracing and (prediction != target and prediction is not None)
+        # for now: Supporting only speculative updates on nesting level 1
+        will_update_when_in_speculative = model.curr_nesting == 1 and model.allow_speculative_updates
+        will_update = will_update_when_in_speculative or not model.in_speculation
+
+
+        if not need_checkpoint:
+            # PHR is being update speculatively always.
+
+            if will_update:
+                model.ibp.update(address, target, jump_to_following_instruction)
+                if will_update_when_in_speculative:
+                    model.checkpoints[-1][-1]["ibp"].predict(address, target, phr = model.ibp.phr) # just for making it possible to update later
+                    model.checkpoints[-1][-1]["ibp"].update(address, target, jump_to_following_instruction, phr= model.ibp.phr)
+
+                # We are not updating PHR ---- as it is backed up
+                model.ibp.update_phr(address, target)  # for not having collisions
+            return
+        
+        #correct path
+        next_instr = target
+        #TODO: handle nesting by applying the correct prediction first --- very dumb (but for doing different would have to backup predictor)
+        model.checkpoint(emulator, next_instr)
+        # update roll-back model with correct path.
+        if will_update:
+            micro_components = model.checkpoints[-1][-1]
+            micro_components["ibp"].update(address, target, jump_to_following_instruction)
+            micro_components["ibp"].update_phr(address, target) # Here we do have to update, as it's not a delayed PHR update.
+
+            if will_update_when_in_speculative:
+                # update the predictor in the checkpoint
+                model.checkpoints[-2][-1]["ibp"].predict(address, target, phr = model.ibp.phr)  # just for making it possible to update later)
+                model.checkpoints[-2][-1]["ibp"].update(address, target, jump_to_following_instruction, phr = model.ibp.phr)
+
+                #NOTE: We are not updating PHR ---- as it is backed up, and it's speculative changes would be squashed in Rollback 
+
+        # We are updating PHR always, as it being updated Speculatively (By Paper observation)
+        model.ibp.update_phr(address, prediction) # Only here!
+
+        model.curr_nesting += 1
+        emulator.reg_write(ucc.UC_X86_REG_RIP, prediction)
+
+    # TODO: should not be in that class, but very before
+    @staticmethod
+    def decode(emulator: Uc, code: bytearray,  code_address, instruction_size: int) -> Tuple[int, str]:
+        """
+        Decodes a jmp/call instruction - provide all necessary for phr update - and indirect
+        """
+        
+        flags: int = emulator.reg_read(ucc.UC_X86_REG_EFLAGS)  # type: ignore
+        rcx: int = emulator.reg_read(ucc.UC_X86_REG_RCX)  # type: ignore
+
+        decoder = cap.Cs(cap.CS_ARCH_X86, cap.CS_MODE_64) #TODO: define once
+        decoder.detail = True
+        instructions = [i for i in decoder.disasm(code, code_address)] # guessing it knows how many bytes to read
+        target = None
+        instruction_type = 0 #TODO: should be direct jmp, indirect jmp (call/jmp), conditional jmp, loop, None (MAYBE using enums)
+        if len(instructions) != 1:
+            return None, None
+            raise Exception("Should be only a single instruction")
+        
+        insn = instructions[0]
+        target, will_jump, is_loop = X86UnicornCondAM.decode(code, flags, rcx) 
+
+        # It's conditional jump, we need to know if it's taken, and calculate the final target address
+        if target:
+            if will_jump:
+                instruction_type = "conditional-taken"
+                # Currently, target is relative to the code address, we want the absolute address
+                target = code_address + instruction_size + target
+            else:
+                instruction_type = "conditional-not-taken"
+                # jmp target is not used in this case, but we still need to return it
+                target = code_address + instruction_size
+
+
+        elif insn.mnemonic in ["jmp","call"]:
+            op = insn.operands[0]
+            if op.type == cap.x86.X86_OP_IMM: 
+                # Direct jump  
+                target = int(insn.op_str, 16) # NOTE: it's full address, as we give it to the dissasembler
+                instruction_type = "direct"        
+            
+            elif op.type == cap.x86.X86_OP_REG:
+                # Indirect jump - register
+                reg_id = op.reg # TODO: check that it's matching
+                target = emulator.reg_read(reg_id)
+                instruction_type = "indirect" # TODO: think about call
+            
+            elif op.type == cap.x86.X86_OP_MEM:
+                mem = op.mem
+                base = emulator.reg_read(mem.base) if mem.base != 0 else 0
+                index = emulator.reg_read(mem.index) if mem.index != 0 else 0
+                scale = mem.scale
+                disp = mem.disp
+
+                addr = base + index * scale + disp 
+                target_bytes = emulator.mem_read(addr, 8)
+                target = int.from_bytes(target_bytes, byteorder='little', signed=False)
+                instruction_type = "indirect" # TODO: think about call
+            
+
+            if insn.mnemonic in ["call"]:
+                # Call instruction
+                instruction_type += "_call"
+            
+        elif insn.mnemonic in ["ret"]:
+            # Return instruction
+            instruction_type = "ret"
+            # target is not set here, as it will be read from the stack
+            rsp = emulator.reg_read(ucc.UC_X86_REG_RSP)  # get the return address from the stack
+            target_bytes = emulator.mem_read(rsp, 8)
+            target = int.from_bytes(target_bytes, byteorder='little', signed=False)
+        else:
+            # Other instruction (not a jump/call/ret)
+            target = None
+            instruction_type = "other"
+            
+
+        return target, instruction_type
+    
+    @staticmethod
+    def create_bp() -> IndirectCombinedPredictor:
+        args = {
+            "method": "combined",
+            "history_max_length": 388,
+        }
+        return IndirectCombinedPredictor(history_max_length = args["history_max_length"])
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.ibp = X86UnicornIndirect.create_bp()
+
+    # NOTE: should be execute IBPB
+    def reset_predictors(self):
+        """
+        Reset the indirect branch predictors.
+        """
+        self.ibp = X86UnicornIndirect.create_bp()
+
+    def reset_model(self, start_of_round: bool = False):
+        if start_of_round or CONF.x86_executor_enable_mwait_reset:
+            self.ibp = X86UnicornIndirect.create_bp()
+        return super().reset_model(start_of_round)
+
+    # Important TODO: 
+    def _checkpoint_micro_components(self) -> Dict[str, Any]:
+        previous_ibp = self.ibp
+        new_ibp = copy.deepcopy(self.ibp)
+        self.ibp = new_ibp
+        return {
+            "ibp": previous_ibp,
+        }
+
+    # Important TODO: 
+    def _restore_micro_components(self, micro_components: Dict[str, Any]) -> None:
+        self.ibp = micro_components["ibp"]
+
+
+    
+class X86UnicornRsb(X86UnicornIndirectSpec):
+    """
+    Contract for return stack buffer mispredicitons.
+    Forces all returns to speculatively go into a wrong target
+    """
+    rsb: RsbPredictor
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.rsb = RsbPredictor(16)
+    
+    @staticmethod
+    def speculate_instruction(emulator: Uc, address, size, model: UnicornModel) -> None:
+        
+        # reached max spec. window? skip -
+        # TODO: what about length of the speculation window? (maximal number of instructions)
+        if len(model.checkpoints) > model.nesting:
+            return
+
+        # if the instruction is undefined, Unicorn will return a huge value as size
+        # skip those
+        if size > 15:  #NOTE: 15 bytes is max instr size on Intel
+            return
+
+        # decode the instruction
+        code: bytearray = emulator.mem_read(address, size)
+
+        target, instruction_type = X86UnicornIndirect.decode(emulator, code, address, size) #checks if a jump and kind of jmp.
+
+        # TODO: currently do not support phr
+        
+        if instruction_type != "ret" and "call" not in instruction_type:
+            return
+        
+        # NOTE: call instruction type should be much smarter
+        if "call" in instruction_type: # update only on correct paths (no specualtive training)
+            pushed_target = emulator.reg_read(ucc.UC_X86_REG_RIP) + size  # next instruction address
+            model.rsb.update_call(address, pushed_target)
+            return
+        
+        #Would update predictor -- 
+        prediction = model.rsb.predict_ret(address, target) # TODO: instead of boolean decision, handle branch target
+        
+        # if len(model.checkpoints) == 0:
+            #update only on correct paths (will affect specultion also)
+        model.rsb.update_ret(address, target)
+        
+        #TODO: handle case where prediction is out of sandbox. (fault/should not happen)
+        #For not tracking mis-speculation when tracer is off.
+        if not model.tracer.enable_tracing:
+            #No need to coninue with speculation
+            return
+
+
+        if prediction is None or prediction == target:
+            return 
+
+        # NOTE: here it is promised to take mis-speculation - and we won't execute the instruction using unicorn (in both cases)
+        # so performing the side-effect or ret. (changing RSP)
+
+        rsp = model.emulator.reg_read(ucc.UC_X86_REG_RSP)
+        model.emulator.reg_write(ucc.UC_X86_REG_RSP, rsp + 8)  # pop the return address from the stack
+
+        #correct path
+        next_instr = target
+        #TODO: handle nesting by applying the correct prediction first --- very dumb (but for doing different would have to backup predictor)
+        model.checkpoint(emulator, next_instr)
+
+        #NOTE: Take misprediction here maybe should check past history/state of predictor
+        # Simulate misprediction
+        emulator.reg_write(ucc.UC_X86_REG_RIP, prediction)
+
+    def _checkpoint_micro_components(self) -> Dict[str, Any]:
+        """
+        Collect the state of the micro-components that are not part of the emulator context.
+        This is used to restore the state after rollback.
+        """
+        previous_rsb = self.rsb
+        new_rsb = copy.deepcopy(self.rsb)
+        self.rsb = new_rsb
+        return {
+            "rsb": previous_rsb,
+        }
+    
+    # TODO: should maybe backup also the predictor
+    def _restore_micro_components(self, micro_components: Dict[str, Any]) -> None:
+        """
+        Restore the state of the micro-components that are not part of the emulator context.
+        This is used to restore the state after rollback.
+        """
+        self.rsb = micro_components["rsb"]
+
+    def reset_model(self, start_of_round: bool = False):
+        if start_of_round or CONF.x86_executor_enable_mwait_reset:
+            self.rsb = RsbPredictor(16)  # Reset the RSB predictor
+        return super().reset_model(start_of_round)
+    
+    # won't be executed when in speculation
+    # NOTE: should be execute IBPB
+    def reset_predictors(self):
+        """
+        Reset the indirect branch predictors.
+        """
+        self.rsb = RsbPredictor(16)  # Reset the RSB predictor
+
+
+
+class X86UnicornReturn(X86UnicornIndirectSpec):
+    """
+    Contract for return rsb + ibp mispredicitons.
+    Simulates all the return instructions prediction process
+    """
+    #NOTE: currently supports only ret prediction
+    rsb: RsbPredictor
+    ibp: IndirectCombinedPredictor
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.rsb = RsbPredictor(16)
+        self.ibp = X86UnicornIndirect.create_bp()  # Reset the IBP predictor
+
+    @staticmethod
+    def speculate_instruction(emulator: Uc, address, size, model: UnicornModel) -> None:
+        
+        # reached max spec. window? skip -
+        # TODO: what about length of the speculation window? (maximal number of instructions)
+        if model.curr_nesting > model.nesting:
+            return
+
+        # if the instruction is undefined, Unicorn will return a huge value as size
+        # skip those
+        if size > 15:  #NOTE: 15 bytes is max instr size on Intel
+            return
+
+        # decode the instruction
+        code: bytearray = emulator.mem_read(address, size)
+
+        target, instruction_type = X86UnicornIndirect.decode(emulator, code, address, size) #checks if a jump and kind of jmp.
+        
+        # I am predicting ret - so I would update the PHR later
+        if (instruction_type not in ["ret","other", "conditional-not-taken"]) and len(model.checkpoints) == 0: 
+            # update phr
+            #TODO: update btb with all kind of branches (for collisions)
+            model.ibp.update_phr(address, target) # check for pc correctness (if not offest)
+            pass
+
+        
+        if instruction_type != "ret" and "call" not in instruction_type:
+            return
+        
+        # NOTE: call instruction type should be much smarter
+        if "call" in instruction_type: # update only on correct paths (no specualtive training)
+            pushed_target = emulator.reg_read(ucc.UC_X86_REG_RIP) + size  # next instruction address
+            model.rsb.update_call(address, pushed_target)
+            return
+        prediction = None
+        tage_prediction = None
+        #Would update predictor -- 
+        if not model.rsb.is_empty():
+            #use rsb
+            prediction = model.rsb.predict_ret(address, target) # TODO: instead of boolean decision, handle branch target
+            model.rsb.update_ret(address, prediction) # the update is not related to the target
+            if not model.in_speculation:
+                tage_prediction = model.ibp.predict(address, target) # just for making it possible to update later
+                #update only on correct paths (will affect specultion also)
+        else:
+            # use btb+ibp
+            prediction = model.ibp.predict(address, target) # TODO: instead of boolean decision, handle branch target
+            #TODO: from prediction --- build full target address 
+            tage_prediction = prediction
+        
+        #will update: will update before checkpoint if: not in speculation & won't be a checkpoint
+        # currently not in transient window and there won't be a mis-speculation
+
+        # will we update the predictor - for later use only currently
+        will_update = not model.in_speculation 
+        
+        # is mis-speculation being visited
+        need_checkpoint = model.tracer.enable_tracing and (prediction != target and prediction is not None)
+        #there is an update && No need of checkpoint 
+        if will_update and not need_checkpoint:
+            # update both when predicting with RSB and when predicting with IBP
+            model.ibp.update(address, target)
+            model.ibp.update_phr(address, target)
+            return
+         
+        elif not will_update and not need_checkpoint:
+            return
+
+        #FROM HERE: mis-speculation is being visited
+        rsp = model.emulator.reg_read(ucc.UC_X86_REG_RSP)
+        model.emulator.reg_write(ucc.UC_X86_REG_RSP, rsp + 8)  # pop the return address from the stack
+
+        # if discovered the address of later return address, it would discover the previous ret before (same mem ~)
+        # if True:
+        if not model.in_speculation:
+            next_instr = target
+            model.checkpoint(emulator, next_instr)
+
+            # NOTE: useless if.
+            if will_update:
+                # update only the predictor in the checkpoint (the correct path)
+                micro_components = model.checkpoints[-1][-1]
+                micro_components["ibp"].update(address, target)
+                micro_components["ibp"].update_phr(address, target)
+
+                # For now: do not update the predictor with prediction
+                pass
+            else:
+                # for now do not update the predictor during nested paths
+                pass
+                #correct path
+            #Explain: Reason for using curr_nesting is the understanding that it is not possible to resolve deep ret before previous ones (as they are all dependent on memory read)
+        model.curr_nesting += 1 
+        emulator.reg_write(ucc.UC_X86_REG_RIP, prediction)
+
+    def _checkpoint_micro_components(self) -> Dict[str, Any]:
+        """
+        Collect the state of the micro-components that are not part of the emulator context.
+        This is used to restore the state after rollback.
+        """
+        previous_rsb = self.rsb
+        previous_ibp = self.ibp
+        self.rsb = copy.deepcopy(self.rsb)
+        self.ibp = copy.deepcopy(self.ibp)  # backup the indirect branch predictor
+        return {
+            "rsb": previous_rsb,
+            "ibp" : previous_ibp  # backup the indirect branch predictor
+        }
+    
+    # TODO: should maybe backup also the predictor
+    def _restore_micro_components(self, micro_components: Dict[str, Any]) -> None:
+        """
+        Restore the state of the micro-components that are not part of the emulator context.
+        This is used to restore the state after rollback.
+        """
+        self.rsb = micro_components["rsb"]
+        self.ibp = micro_components["ibp"]
+
+    def reset_model(self, start_of_round: bool = False):
+        if start_of_round or CONF.x86_executor_enable_mwait_reset:
+            self.rsb = RsbPredictor(16)  # Reset the RSB predictor 
+            self.ibp = X86UnicornIndirect.create_bp()  # Reset the IBP predictor
+        return super().reset_model(start_of_round)
+
+    def reset_predictors(self):
+        """
+        Reset the indirect branch predictors.
+        """
+        self.rsb = RsbPredictor(16)  # Reset the RSB predictor 
+        self.ibp = X86UnicornIndirect.create_bp()  # Reset the IBP predictor
+
+
+
+class X86UnicornReturnIndirectBTB(X86UnicornIndirectSpec):
+    """
+    Contract for return-(rsb+btb) + indirect-btb mispredicitons.
+    Simulates all the return instructions prediction process
+    """
+    #NOTE: currently supports only ret+indirect prediction on BTB only.
+    rsb: RsbPredictor
+    btb: IndirectBTBPredictor
+
+    # NOTE: won't handle collision between ret to indirect jumps for now.
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.rsb = RsbPredictor(16)
+        self.btb = IndirectBTBPredictor()  # Reset the BTB predictor
+
+    
+    @staticmethod
+    def speculate_instruction(emulator: Uc, address, size, model: UnicornModel) -> None:
+        
+        # reached max spec. window? skip -
+        # TODO: what about length of the speculation window? (maximal number of instructions)
+        if model.curr_nesting > model.nesting:
+            return
+
+        # if the instruction is undefined, Unicorn will return a huge value as size
+        # skip those
+        if size > 15:  #NOTE: 15 bytes is max instr size on Intel
+            return
+
+        # decode the instruction
+        code: bytearray = emulator.mem_read(address, size)
+
+        target, instruction_type = X86UnicornIndirect.decode(emulator, code, address, size) #checks if a jump and kind of jmp.
+        
+        # I am predicting ret - so I would update the PHR later
+        if (instruction_type not in ["other", "conditional-not-taken"]) and not model.in_speculation:
+            # update phr            
+            # model.btb.update_phr(address, target) # check for pc correctness (if not offest)
+            pass
+        
+        if instruction_type not in ["ret","indirect"] and "call" not in instruction_type:
+            return
+        
+        # NOTE: call instruction type should be much smarter
+        if "call" in instruction_type: 
+            # TODO: currently do not support indirect call prediction here
+            pushed_target = emulator.reg_read(ucc.UC_X86_REG_RIP) + size  # next instruction address
+            model.rsb.update_call(address, pushed_target)
+            return
+        
+        prediction = None
+        btb_prediction = None
+        
+        if instruction_type == "ret":
+        #Would update predictor -- 
+            if not model.rsb.is_empty():
+                #use rsb
+                prediction = model.rsb.predict_ret(address, target)
+                model.rsb.update_ret(address, prediction) # the update is not related to the target
+                if not model.in_speculation:
+                    btb_prediction = model.btb.predict(address, target) # just for making it possible to update later
+                    #update only on correct paths (will affect specultion also)
+            else:
+                # use btb+ibp
+                prediction = model.btb.predict(address, target)
+                btb_prediction = prediction
+        
+        else:
+            # use btb
+            btb_prediction = model.btb.predict(address, target)
+            prediction = btb_prediction  # for now, use the same prediction for ret and indirect jumps
+
+        
+        #will update: will update before checkpoint if: not in speculation & won't be a checkpoint
+        # currently not in transient window and there won't be a mis-speculation
+        # will we update the predictor - for later use only currently
+
+        instructions_to_check_speculative_update = ["indirect","ret"] if CONF.allow_speculative_updates_on_rets else ["indirect"] 
+        will_update_when_in_speculative = (model.curr_nesting == 1 and instruction_type in instructions_to_check_speculative_update) and model.allow_speculative_updates
+        will_update = will_update_when_in_speculative or not model.in_speculation # allow updating for level 1 of indirect speculation  
+        
+        # is mis-speculation being visited
+        need_checkpoint = (model.tracer.enable_tracing or CONF.follow_misprediction_before_tracing) and (prediction != target and prediction is not None)
+
+        #there is an update && No need of checkpoint 
+        if will_update and not need_checkpoint:
+            # update both when predicting with RSB and when predicting with IBP
+            model.btb.update(address, target)
+            if will_update_when_in_speculative:
+                model.checkpoints[-1][-1]["btb"].predict(address, target) # just for making it possible to update later
+                #NOTE: would it be on order (with the original?) --- altough resolve order was different
+                model.checkpoints[-1][-1]["btb"].update(address, target)
+            # model.ibp.update_phr(address, target)
+            return
+         
+        elif not will_update and not need_checkpoint:
+            return
+
+        # From here: needs checkpoint
+
+        if instruction_type == "ret":
+            #FROM HERE: mis-speculation is being visited
+            rsp = model.emulator.reg_read(ucc.UC_X86_REG_RSP)
+            model.emulator.reg_write(ucc.UC_X86_REG_RSP, rsp + 8)  # pop the return address from the stack
+
+        # if discovered the address of later return address, it would discover the previous ret before (same mem ~)
+        # Because it is combined we will search over both of the paths
+        if True:
+        # if not model.in_speculation:
+            next_instr = target
+            model.checkpoint(emulator, next_instr)
+
+            # NOTE: useless if.
+            if will_update:
+                # update only the predictor in the checkpoint (the correct path)
+                micro_components = model.checkpoints[-1][-1]
+                micro_components["btb"].update(address, target)
+                # micro_components["ibp"].update_phr(address, target)
+                if will_update_when_in_speculative:
+                    #NOTE: would it be on order (with the original?)
+                    # update the first checkpoint
+                    model.checkpoints[0][-1]["btb"].predict(address, target) # just for making it possible to update later
+                    model.checkpoints[0][-1]["btb"].update(address, target)
+                # For now: do not update the predictor with prediction
+                pass
+            else:
+                # for now do not update the predictor during nested paths
+                pass
+                #correct path
+            #Explain: Reason for using curr_nesting is the understanding that it is not possible to resolve deep ret before previous ones (as they are all dependent on memory read)
+        model.curr_nesting += 1 
+        emulator.reg_write(ucc.UC_X86_REG_RIP, prediction)
+
+    def _checkpoint_micro_components(self) -> Dict[str, Any]:
+        """
+        Collect the state of the micro-components that are not part of the emulator context.
+        This is used to restore the state after rollback.
+        """
+        previous_rsb = self.rsb
+        previous_btb = self.btb
+        self.rsb = copy.deepcopy(self.rsb)
+        self.btb = copy.deepcopy(self.btb)  # backup the indirect branch predictor
+        return {
+            "rsb": previous_rsb,
+            "btb" : previous_btb  # backup the indirect branch predictor
+        }
+    
+    # TODO: should maybe backup also the predictor
+    def _restore_micro_components(self, micro_components: Dict[str, Any]) -> None:
+        """
+        Restore the state of the micro-components that are not part of the emulator context.
+        This is used to restore the state after rollback.
+        """
+        self.rsb = micro_components["rsb"]
+        self.btb = micro_components["btb"]
+
+    def reset_model(self, start_of_round: bool = False):
+        if start_of_round or CONF.x86_executor_enable_mwait_reset:
+            self.rsb = RsbPredictor(16)  # Reset the RSB predictor 
+            self.btb = IndirectBTBPredictor()  # Reset the BTB 
+        return super().reset_model(start_of_round)
+
+    def reset_predictors(self):
+        """
+        Reset the indirect branch predictors.
+        """
+        self.rsb = RsbPredictor(16)  # Reset the RSB predictor 
+        self.btb = IndirectBTBPredictor()  # Reset the BTB 
+
+class X86UnicornCondAM(X86UnicornSpec):
     """
     Contract for conditional branch mispredicitons.
     Forces all cond. branches to speculatively go into a wrong target
@@ -641,7 +1334,7 @@ class X86UnicornCond(X86UnicornSpec):
         0xE2: lambda c, f, r: (c[1:], r != 1, True),  # LOOP
         0xE3: lambda c, f, r: (c[1:], r == 0, False),  # J*CXZ
         0x0F: lambda c, f, r:
-        X86UnicornCond.multibyte_jmp.get(c[1], (lambda _, __, ___: ([0], False, False)))(c, f, r)
+        X86UnicornCondAM.multibyte_jmp.get(c[1], (lambda _, __, ___: ([0], False, False)))(c, f, r)
     }  # yapf: disable
 
     multibyte_jmp: Dict = {
@@ -668,6 +1361,9 @@ class X86UnicornCond(X86UnicornSpec):
     @staticmethod
     def speculate_instruction(emulator: Uc, address, size, model: UnicornModel) -> None:
         # reached max spec. window? skip
+        if not model.tracer.enable_tracing:
+            return
+        
         if len(model.checkpoints) >= model.nesting:
             return
 
@@ -680,7 +1376,7 @@ class X86UnicornCond(X86UnicornSpec):
         code: bytearray = emulator.mem_read(address, size)
         flags: int = emulator.reg_read(ucc.UC_X86_REG_EFLAGS)  # type: ignore
         rcx: int = emulator.reg_read(ucc.UC_X86_REG_RCX)  # type: ignore
-        target, will_jump, is_loop = X86UnicornCond.decode(code, flags, rcx)
+        target, will_jump, is_loop = X86UnicornCondAM.decode(code, flags, rcx)
 
         # not a a cond. jump? ignore
         if not target:
@@ -694,10 +1390,13 @@ class X86UnicornCond(X86UnicornSpec):
         next_instr = address + size + target if will_jump else address + size
         model.checkpoint(emulator, next_instr)
 
+        model.curr_nesting += 1
+
         # Simulate misprediction
         if will_jump:
             emulator.reg_write(ucc.UC_X86_REG_RIP, address + size)
         else:
+            emulator.reg_write(ucc.UC_X86_REG_RIP, address + size + target)
             emulator.reg_write(ucc.UC_X86_REG_RIP, address + size + target)
 
     @staticmethod
@@ -707,15 +1406,915 @@ class X86UnicornCond(X86UnicornSpec):
         returns its expected target, whether it will jump to the target (based
         on the `flags` value), and whether it is a LOOP instruction
         """
-        calculate_target = X86UnicornCond.jumps.get(code[0], (lambda _, __, ___:
+        calculate_target = X86UnicornCondAM.jumps.get(code[0], (lambda _, __, ___:
                                                               ([0], False, False)))
         target, will_jump, is_loop = calculate_target(code, flags, rcx)
-        if len(target) == 1:
-            return target[0], will_jump, is_loop
-        return int.from_bytes(target, byteorder='little'), will_jump, is_loop
+        return int.from_bytes(target, byteorder='little', signed=True), will_jump, is_loop
+
+class X86UnicornCond(X86UnicornSpec):
+    """
+    Contract for conditional branch mispredicitons.
+    Simulates the TAGE branch predictor's decisions and tries to prune impossible flows.
+    """
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        # Indirector Fig. 10
+        self.btb = BTB(sets_number=pow(2,10), ways_number=12)
+        # Half & Half Table 3
+        self.phr = PathHistoryRegister(max_bits=388)
+        self.cbp = ConditionalTAGEPredictor(history_max_length=388)
+
+    @staticmethod
+    def speculate_instruction(emulator: Uc, address, size, model: UnicornModel) -> None:
+        # NOTE: for now, updating on all nesting levels. Need to try and see if it takes too muc
+
+        if not isinstance(model, X86UnicornCond):
+            raise ValueError("Unexpected model type at X86UnicornCond::speculate_instruction")
+
+        if len(model.checkpoints) >= model.nesting:
+            return
+
+        
+        # undefined instructions (bytes is max instr size on Intel)
+        if size > 15:  
+            return
+        
+
+        # decode the instruction
+        code: bytearray = emulator.mem_read(address, size)
+        flags: int = emulator.reg_read(ucc.UC_X86_REG_EFLAGS)
+        rcx: int = emulator.reg_read(ucc.UC_X86_REG_RCX)
+        target, will_jump, is_loop = X86UnicornCondAM.decode(code, flags, rcx)
+
+        direct_jmp_opcodes = [0xE9, 0xEB, 0xC3, 0xE8]   # JMP Rel16, JMP Rel32, RET, CALL
+        # if (direct jmp): update PHR and return
+        if (not target) and (code[0] in direct_jmp_opcodes):
+            if code[0] == 0xC3:  # special case: RET (absolute address)
+                rsp = emulator.reg_read(ucc.UC_X86_REG_RSP)  # get pointer to the return address
+                target_bytes = emulator.mem_read(rsp, 8)     # pointer dereference
+                target = int.from_bytes(target_bytes, byteorder='little', signed=False) 
+            else:
+                target = code[1:]
+                target = int.from_bytes(target, byteorder='little', signed=True)
+                target = address + size + target
+                
+            model.phr.update(address, target)
+            return
+        elif not target:    # Not a branch
+            return
+        if CONF.dbg_predictor: 
+            print("ADDRESS: ", hex(address))
+            print("WILL JUMP: ", will_jump)
+
+        # else: start prediction process!
+        target = address + size + target
+        will_jump = int(will_jump)
+        phr = ba2int(model.phr.register)
+        # search BTB
+        btb_res = model.btb.search(address)
+
+        # BTB hit
+        if btb_res:
+            # Query the CBP
+            prediction, provider_idx, altpred, altpred_idx = model.cbp.predict(address, phr)
+
+            # DBG
+            if CONF.dbg_predictor:
+                print(f"\nPrediction: {prediction, provider_idx, altpred, altpred_idx}")
+        # BTB-miss
+        else:
+            # if "NT", SLS is right so we can update and prune (conclusion 1)
+            if not will_jump:    
+                # allocate an entry in the BTB
+                model.btb.allocate(address, target)
+                # allocate an entry in the base predictor + PHT1 (conclusion 3)
+                model.cbp.allocate(0, address, phr, will_jump, target)
+                model.cbp.allocate(1, address, phr, will_jump, target)
+
+                # DBG
+                if CONF.dbg_predictor:
+                    print("\nBTB miss + correct")
+                    model.btb.print_btb(model.code_execution_start)
+                    print(f"PHR (hash): {abs(hash(model.phr.register.tobytes()))}")
+                    model.cbp.print_cbp(model.code_execution_start)
+                return
+            # if "T" but tracing is off, then can also update and prune
+            elif not model.tracer.enable_tracing:
+                # allocate an entry in the BTB
+                model.btb.allocate(address, target)
+                # allocate an entry in the base predictor + PHT1 + PHT2 (conclusion 3)
+                model.cbp.allocate(0, address, phr, will_jump, target)
+                model.cbp.allocate(1, address, phr, will_jump, target)
+                model.cbp.allocate(2, address, phr, will_jump, target)
+                # Update PHR (because branch is taken)
+                model.phr.update(address, target)
+
+                # DBG
+                if CONF.dbg_predictor:
+                    print("\nBTB miss + incorrect + tracing off")
+                    model.btb.print_btb(model.code_execution_start)
+                    print(f"PHR (hash): {abs(hash(model.phr.register.tobytes()))}")
+                    model.cbp.print_cbp(model.code_execution_start)
+                return
+
+        # if we are here it's either:
+        # (1) (BTB hit + correct prediction) 
+        # (2) (BTB hit + incorrect prediction) and (tracing is off)
+        # (3) (BTB hit + incorrect prediction) and (tracing is on)
+        # (4) (BTB miss + incorrect SLS prediction) and (tracing is on)
+
+        # (1) or (2)
+        if (btb_res and prediction == will_jump) or (not model.tracer.enable_tracing):
+            # update the CBP
+            model.cbp.update(address, phr, target, will_jump, prediction, provider_idx, altpred, altpred_idx)
+            # If "T" then also update PHR
+            if will_jump:
+                model.phr.update(address, target)
+
+            # DBG
+            if CONF.dbg_predictor:
+                print("\nBTB hit + correct " if model.tracer.enable_tracing else "\nBTB hit + Incorrect + tracing off")
+                model.btb.print_btb(model.code_execution_start)
+                print(f"PHR (hash): {abs(hash(model.phr.register.tobytes()))}")
+                model.cbp.print_cbp(model.code_execution_start)
+    
+            return
+
+        # if we are here, we need a checkpoint
+        next_instruction = target if will_jump else (address + size)
+        model.checkpoint(emulator, next_instruction)
+        # Needed because once we change RIP then the responsibility for doing "LOOP" transfers to us
+        if is_loop:
+            emulator.reg_write(ucc.UC_X86_REG_RCX, rcx-1)
+        # the state of the CBP for the correct path (we will rollback to this)
+        components_at_checkpoint = model.checkpoints[-1][-1]
+
+        # (3)
+        if btb_res: 
+            # update CBP at the correct path (with the correct direction)
+            components_at_checkpoint['cbp'].update(address, phr, target, will_jump, prediction, provider_idx, altpred, altpred_idx)
+            # update the CBP at the wrong path (with the incorrect direction)
+            model.cbp.update(address, phr, target, (1-will_jump), prediction, provider_idx, altpred, altpred_idx)
+
+        # (4)
+        else:
+            # Updates for the correct path:
+            # allocate in BTB
+            components_at_checkpoint['btb'].allocate(address, target)
+            # allocate in the base predictor + PHT1 + PHT2 (conclusion 3)
+            components_at_checkpoint['cbp'].allocate(0, address, phr, will_jump, target)
+            components_at_checkpoint['cbp'].allocate(1, address, phr, will_jump, target)
+            components_at_checkpoint['cbp'].allocate(2, address, phr, will_jump, target)
+
+            # Updates for the incorrect path:
+            # allocate in BTB
+            model.btb.allocate(address, target)
+            # allocate in the base predictor + PHT1 (conclusion 3)
+            model.cbp.allocate(0, address, phr, (1-will_jump), target)
+            model.cbp.allocate(1, address, phr, (1-will_jump), target)
+
+        # if "T" => update PHR at the correct path
+        if will_jump:
+            components_at_checkpoint['phr'].update(address, target)
+        # if "NT" => update PHR at the incorrect path
+        else:
+            model.phr.update(address, target)
+
+        # DBG
+        if CONF.dbg_predictor:
+            print("\nBTB hit + incorrect" if btb_res else "\nBTB miss + incorrect + tracing on")
+            print("Updates at rollback:")
+            components_at_checkpoint['btb'].print_btb(model.code_execution_start)
+            print(f"PHR (hash): {abs(hash(components_at_checkpoint['phr'].register.tobytes()))}")
+            components_at_checkpoint['cbp'].print_cbp(model.code_execution_start)
+
+            print("Updates in speculation:")
+            model.btb.print_btb(model.code_execution_start)
+            print(f"PHR (hash): {abs(hash(model.phr.register.tobytes()))}")
+            model.cbp.print_cbp(model.code_execution_start)
+
+        model.curr_nesting += 1
+
+        # speculatively go into the wrong path
+        if will_jump:
+            emulator.reg_write(ucc.UC_X86_REG_RIP, address + size) # don't take jump
+        else:
+            emulator.reg_write(ucc.UC_X86_REG_RIP, target) # take jump
+        
+
+    def reset_model(self, start_of_round: bool = False):
+        if start_of_round or CONF.x86_executor_enable_mwait_reset:
+            # Indirector Fig. 10
+            self.btb = BTB(sets_number=pow(2,10), ways_number=12)
+            # Half & Half Table 3
+            self.phr = PathHistoryRegister(max_bits=388)
+            self.cbp = ConditionalTAGEPredictor(history_max_length=388) 
+        return super().reset_model(start_of_round)
+
+    def _checkpoint_micro_components(self) -> Dict[str, Any]:
+        previous_btb = self.btb
+        previous_phr = self.phr
+        previous_cbp = self.cbp
+
+        new_btb = copy.deepcopy(self.btb)
+        new_phr = copy.deepcopy(self.phr)
+        new_cbp = copy.deepcopy(self.cbp)
+
+        self.btb = new_btb
+        self.phr = new_phr
+        self.cbp = new_cbp        
+
+        return {
+            "btb": previous_btb,
+            "phr": previous_phr,
+            "cbp": previous_cbp
+        }
+
+    def _restore_micro_components(self, micro_components: Dict[str, Any]) -> None:
+        self.btb = micro_components["btb"]
+        self.phr = micro_components["phr"]
+        self.cbp = micro_components["cbp"]
+
+
+    @staticmethod
+    def decode(code: bytearray, flags: int, rcx: int) -> Tuple[int, bool, bool]:
+        """
+        Decodes the instruction encoded in `code` and, if it's a conditional jump,
+        returns its expected target, whether it will jump to the target (based
+        on the `flags` value), and whether it is a LOOP instruction
+        """
+        calculate_target = X86UnicornCondAM.jumps.get(code[0], (lambda _, __, ___:
+                                                              ([0], False, False)))
+        target, will_jump, is_loop = calculate_target(code, flags, rcx)
+        return int.from_bytes(target, byteorder='little', signed=True), will_jump, is_loop
+    
+        
+
+
+# class X86UnicornCond(X86UnicornSpec):
+#     """
+#     Contract for conditional branch mispredicitons.
+#     Forces all cond. branches to speculatively go into a wrong target
+#     """
+#     cbp: ConditionalTAGE
+#     phr: PathHistoryRegister
+#     btb: BTB
+
+#     jumps = {
+#         # c - the byte code of the instruction
+#         # f - the value of EFLAGS
+#         # r - the value of RCX (loop counter)
+#         0x70: lambda c, f, r: (c[1:], f & FLAGS_OF != 0, False, True),  # JO
+#         0x71: lambda c, f, r: (c[1:], f & FLAGS_OF == 0, False, True),  # JNO
+#         0x72: lambda c, f, r: (c[1:], f & FLAGS_CF != 0, False, True),  # JB
+#         0x73: lambda c, f, r: (c[1:], f & FLAGS_CF == 0, False, True),  # JAE
+#         0x74: lambda c, f, r: (c[1:], f & FLAGS_ZF != 0, False, True),  # JZ
+#         0x75: lambda c, f, r: (c[1:], f & FLAGS_ZF == 0, False, True),  # JNZ
+#         0x76: lambda c, f, r: (c[1:], f & FLAGS_CF != 0 or f & FLAGS_ZF != 0, False, True),  # JNA / JBE
+#         0x77: lambda c, f, r: (c[1:], f & FLAGS_CF == 0 and f & FLAGS_ZF == 0, False, True),  # JNBE / JA
+#         0x78: lambda c, f, r: (c[1:], f & FLAGS_SF != 0, False, True),  # JS
+#         0x79: lambda c, f, r: (c[1:], f & FLAGS_SF == 0, False, True),  # JNS
+#         0x7A: lambda c, f, r: (c[1:], f & FLAGS_PF != 0, False, True),  # JP
+#         0x7B: lambda c, f, r: (c[1:], f & FLAGS_PF == 0, False, True),  # JPO
+#         0x7C: lambda c, f, r: (c[1:], (f & FLAGS_SF == 0) != (f & FLAGS_OF == 0), False, True),  # JNGE
+#         0x7D: lambda c, f, r: (c[1:], (f & FLAGS_SF == 0) == (f & FLAGS_OF == 0), False, True),  # JNL
+#         0x7E: lambda c, f, r:
+#         (c[1:], f & FLAGS_ZF != 0 or (f & FLAGS_SF == 0) != (f & FLAGS_OF == 0), False, True), # JNG
+#         0x7F: lambda c, f, r:
+#         (c[1:], f & FLAGS_ZF == 0 and (f & FLAGS_SF == 0) == (f & FLAGS_OF == 0), False, True), # JNLE
+#         0xE0: lambda c, f, r: (c[1:], r != 1 and (f & FLAGS_ZF == 0), True, True),  # LOOPNE
+#         0xE1: lambda c, f, r: (c[1:], r != 1 and (f & FLAGS_ZF != 0), True, True),  # LOOPE
+#         0xE2: lambda c, f, r: (c[1:], r != 1, True, True),  # LOOP
+#         0xE3: lambda c, f, r: (c[1:], r == 0, False, True),  # J*CXZ
+#         # Non-conditional jumps
+#         0xE8: lambda c, f, r: (c[1:], True, False, False), # CALL
+#         0xE9: lambda c, f, r: (c[1:], True, False, False), # JMP
+#         0xEB: lambda c, f, r: (c[1:], True, False, False), # JMP
+#         # multibyte jumps
+#         0x0F: lambda c, f, r:
+#         X86UnicornCond.multibyte_jmp.get(c[1], (lambda _, __, ___: ([0], False, False, False)))(c, f, r),
+#     }  # yapf: disable
+
+#     multibyte_jmp: Dict = {
+#         0x80: lambda c, f, r: (c[2:], f & FLAGS_OF != 0, False, True),  # JO
+#         0x81: lambda c, f, r: (c[2:], f & FLAGS_OF == 0, False, True),  # JNO
+#         0x82: lambda c, f, r: (c[2:], f & FLAGS_CF != 0, False, True),  # JB
+#         0x83: lambda c, f, r: (c[2:], f & FLAGS_CF == 0, False, True),  # JAE
+#         0x84: lambda c, f, r: (c[2:], f & FLAGS_ZF != 0, False, True),  # JE
+#         0x85: lambda c, f, r: (c[2:], f & FLAGS_ZF == 0, False, True),  # JNE
+#         0x86: lambda c, f, r: (c[2:], f & FLAGS_CF != 0 or f & FLAGS_ZF != 0, False, True),  # JBE
+#         0x87: lambda c, f, r: (c[2:], f & FLAGS_CF == 0 and f & FLAGS_ZF == 0, False, True),  # JA
+#         0x88: lambda c, f, r: (c[2:], f & FLAGS_SF != 0, False, True),  # JS
+#         0x89: lambda c, f, r: (c[2:], f & FLAGS_SF == 0, False, True),  # JNS
+#         0x8A: lambda c, f, r: (c[2:], f & FLAGS_PF != 0, False, True),  # JP
+#         0x8B: lambda c, f, r: (c[2:], f & FLAGS_PF == 0, False, True),  # JPO
+#         0x8C: lambda c, f, r: (c[2:], (f & FLAGS_SF == 0) != (f & FLAGS_OF == 0), False, True),  # JNGE
+#         0x8D: lambda c, f, r: (c[2:], (f & FLAGS_SF == 0) == (f & FLAGS_OF == 0), False, True),  # JNL
+#         0x8E: lambda c, f, r:
+#         (c[2:], f & FLAGS_ZF != 0 or (f & FLAGS_SF == 0) != (f & FLAGS_OF == 0), False, True),
+#         0x8F: lambda c, f, r:
+#         (c[2:], f & FLAGS_ZF == 0 and (f & FLAGS_SF == 0) == (f & FLAGS_OF == 0), False, True),
+#     }  # yapf: disable
+
+#     def __init__(self, *args):
+#         super().__init__(*args)
+#         self.cbp = X86UnicornCond.create_bp() 
+#         self.phr = PathHistoryRegister(max_bits=388)
+#         self.btb = BTB(sets_number=pow(2,10), ways_number=12)
+#         self.last_branch_direction = -1
+
+#         if PROF.enable:
+#             X86UnicornCond.decode_for_cond = PROF.timed("decode_for_cond")(X86UnicornCond.decode_for_cond)
+#             X86UnicornCond.checkpoint = PROF.timed("model.checkpoint")(X86UnicornCond.checkpoint)
+#             X86UnicornCond.rollback = PROF.timed("model.rollback")(X86UnicornCond.rollback)
+
+#             cls = type(self)
+#             if not getattr(cls, "_prof_wrapped", False):
+#                 cls.decode_for_cond = PROF.timed("decode_for_cond")(cls.decode_for_cond)
+#                 cls.checkpoint      = PROF.timed("model.checkpoint")(cls.checkpoint)
+#                 cls._prof_wrapped = True
+
+#             # Wrap component classes (BTB/CBP/PHR). This is safe to run repeatedly.
+#             _wrap_if_exists(type(self.phr), "update", "phr.update")
+
+#             for name in ("search", "allocate", "update"):
+#                 _wrap_if_exists(type(self.btb), name, f"btb.{name}")
+
+#             for name in ("predict", "update", "allocate_in_base_table"):
+#                 _wrap_if_exists(type(self.cbp), name, f"cbp.{name}")
+        
+#         # _wrap_if_exists("int2ba")
+
+#         current_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+#         # print_and_append("log.txt","started %s" % current_time)
+#     @staticmethod 
+#     def create_bp(args={}):
+#         #TODO: should be read from config probably
+#         # args ={
+#         #     "method": "gshare",
+#         #     "cbits": 2,
+#         #     "cinit": 1,
+#         #     "pht_size":1024
+#         # }
+
+#         args ={
+#             "method": "combined",
+#             "history_max_length": 388,
+#         }
+
+#         methods = {
+#             'one-level': OneLevel,
+#             'two-level-global': TwoLevelGlobal,
+#             'gshare': GShare,
+#             'two-level-local': TwoLevelLocal,
+#             'tournament': TournamentPredictor,
+#             'tage': ConditionalTAGE
+#         }
+
+#         if args["method"] == "combined":
+#             return ConditionalTAGE(history_max_length = args["history_max_length"])
+
+#         return methods[args["method"]](*list(args.values())[1:])
+    
+#     @staticmethod
+#     def speculate_instruction(emulator: Uc, address, size, model: UnicornModel) -> None:
+#         if not isinstance(model, X86UnicornCond):
+#             raise ValueError("Unexpected model type in 'X86UnicornCond.speculate_instruction'")
+        
+#         # if max nesting => skip
+#         if len(model.checkpoints) >= model.nesting:
+#             return
+
+#         # if the instruction is too long => skip        
+#         if size > 15: 
+#             return
+
+#         # Step 1: decode the instruction
+#         code: bytearray = emulator.mem_read(address, size)
+#         flags: int = emulator.reg_read(ucc.UC_X86_REG_EFLAGS) 
+#         rcx: int = emulator.reg_read(ucc.UC_X86_REG_RCX)
+#         target, will_jump, is_loop, inst_type = X86UnicornCond.decode_for_cond(emulator, code, flags, rcx, address)
+#         # (target, will_jump, is_loop), is_cond = X86UnicornCondAM.decode(code, flags, rcx),True
+
+#         # Step 2: if not a branch => skip, o.w calc correct target
+#         if inst_type == "other":
+#             return
+        
+#         if inst_type == "ret":
+#             dest = target
+        
+#         else: # cond + direct
+#             if will_jump: 
+#                 dest = address + size + target
+#             else:
+#                 dest = address + size
+
+#         dest_if_taken = address + size + target
+
+#         # Step 3: If not conditional then it's direct => update PHR and skip.
+#         if not inst_type.startswith("conditional"):
+#             #if will_jump and not model.in_speculation:
+#             model.phr.update(address, dest)
+#             return
+        
+#         # Step 4: predict branch direction
+#         address_ba = int2ba(address, length=PC_LENGTH, endian="little")
+#         btb_entry = model.btb.search(address_ba)
+#         btb_miss = not btb_entry
+
+#         prediction = None
+#         if not btb_miss:
+#             prediction = model.cbp.predict(address, model.phr.register) # cond => predict
+#             #print(f"CBP Prediction: {prediction}")
+#             pred, provider_index, confidence, last_reverted, altpred, altpred_index, altpred_confidence = prediction
+
+#         need_checkpoint = True
+
+#         if CONF.dbg_predictor:
+#             model.btb.print_btb(model.code_execution_start - 0x27c) # Think its execution?
+#             model.cbp.print_cbp(model.code_execution_start - 0x27c)
+#         # Step 5: handle the prediction and decide how to continue
+        
+#         # case 1: BTB Miss => predict "Not Taken"
+#         if btb_miss:
+#             need_checkpoint = will_jump # NOTE: for a btb miss, prediction would be "Not Taken"
+            
+#             if not model.in_speculation and not will_jump: # Update here already since were on the correct path
+#                 model.btb.allocate(address_ba, "conditional", dest_if_taken)
+#                 model.cbp.allocate_in_base_table(address, will_jump, dest_if_taken)
+
+#                 # DEBUG
+#                 if CONF.dbg_predictor:
+#                     model.btb.print_btb(model.code_execution_start - 0x27c)
+#                     model.cbp.print_cbp(model.code_execution_start - 0x27c)
+
+#         # case 2: BTB hit + correct prediction
+
+#         # NOTE: case 2.1: observed that in a lot of cases where the last branch was in the opposite direction 
+#         # to the prediction, and the confidence is weak, the prediction is reverted). 
+#         if prediction and CONF.dbg_predictor:
+#         if prediction and last_reverted and pred != 1:
+#             pred = 1-pred 
+
+#         # case 2.2: check for a correct prediction
+#         if prediction and pred == will_jump:
+#             need_checkpoint = False
+#             if not model.in_speculation: # if nesting == 0
+#                 model.cbp.update(address, model.phr.register, dest_if_taken, will_jump,
+#                                  pred, provider_index, confidence, altpred, altpred_index, altpred_confidence)
+            
+#             # if will_jump:
+#             #     model.phr.update(address, dest_if_taken) # Half & Half Observation 1.
+
+#                 # DEBUG
+#                 if CONF.dbg_predictor:
+#                     model.btb.print_btb(model.code_execution_start - 0x27c)
+#                     model.cbp.print_cbp(model.code_execution_start - 0x27c)
+        
+#         # case 3: BTB hit + wrong prediction (but tracing is off)
+#         elif prediction and not model.tracer.enable_tracing:
+#             if not model.in_speculation: # if nesting == 0
+#                 model.cbp.update(address, model.phr.register, dest_if_taken, will_jump,
+#                                  pred, provider_index, confidence, altpred, altpred_index, altpred_confidence)
+#                 # DEBUG
+#                 if CONF.dbg_predictor:
+#                     model.btb.print_btb(model.code_execution_start - 0x27c)
+#                     model.cbp.print_cbp(model.code_execution_start - 0x27c)
+        
+
+#         if not model.tracer.enable_tracing: 
+#             if will_jump:
+#                 model.phr.update(address, dest_if_taken)
+#             if CONF.dbg_predictor:
+#             return
+    
+#         if not need_checkpoint:
+#             if will_jump:
+#                 model.phr.update(address, dest_if_taken)
+#             if CONF.dbg_predictor:
+#             return
+
+
+#         # Only here we are affecting rip, the other parts would still execute the loop instruction
+#         if is_loop:
+#             # would be updated afterwards by uc
+#             emulator.reg_write(ucc.UC_X86_REG_RCX, rcx-1)
+
+#         # case 4: if wer'e here, there must be a misprediction.
+#         will_update = not model.in_speculation
+#         # print("IS SPECULATION: ", model.in_speculation)
+        
+        
+#         # Step 6: checkpoint and update at the checkpoint accordingly
+#         model.checkpoint(emulator, dest)
+
+#         if will_update: # if nesting == 0 
+#             micro_components = model.checkpoints[-1][-1] # the saved component for correct-path speculation.(we will rollback to this)
+#             if btb_miss: # If Missed in BTB then only need to allocate in base table
+#                 micro_components["btb"].allocate(address_ba, "conditional", dest_if_taken) 
+#                 micro_components["cbp"].allocate_in_base_table(address, will_jump, dest_if_taken) # 
+#             else: 
+#                 micro_components["cbp"].update(address, model.phr.register, dest_if_taken, will_jump,
+#                                     pred, provider_index, confidence, altpred, altpred_index, altpred_confidence)
+
+#             if will_jump:
+#                 micro_components["phr"].update(address, dest_if_taken) # Half & Half Observation 1.
+
+#             # DEBUG
+#             if CONF.dbg_predictor:
+#                 if btb_miss:
+#                 micro_components["btb"].print_btb(model.code_execution_start - 0x27c)
+#                 micro_components["cbp"].print_cbp(model.code_execution_start - 0x27c)
+
+
+#         model.curr_nesting += 1
+
+#         # Step 6: update rip to the incorrect direction to smulate a misprediction
+#         # NOTE: no need to check polluted btb entry like in cond+indirect since there are
+#         # no additional branch types in the contract. 
+#         if will_jump:
+#             emulator.reg_write(ucc.UC_X86_REG_RIP, address + size) # don't take jump
+#         else:
+#             if model.allow_speculative_updates:
+#                 model.phr.update(address, address+size+target) # NOTE: speculative update of PHR
+#             emulator.reg_write(ucc.UC_X86_REG_RIP, address + size + target) # take jump
+
+#     @staticmethod
+#     def decode_for_cond(emulator: Uc, code: bytearray, flags: int, rcx: int, inst_address: int) -> Tuple[int, bool, bool, bool]:
+#         """
+#         Decodes the instruction encoded in `code` and, if it's a conditional jump,
+#         returns its expected target, whether it will jump to the target (based
+#         on the `flags` value), and whether it is a LOOP instruction
+#         """
+#         # First, calculate if it's ret
+#         inst_type = "other"
+#         calculate_target = X86UnicornCond.jumps.get(code[0], (lambda _, __, ___:
+#                                                               ([-1], False, False, False)))
+#         target, will_jump, is_loop, is_cond = calculate_target(code, flags, rcx)
+
+#         if target and target != [-1]:
+#             if is_cond:
+#                 inst_type = "conditional-taken" if will_jump else "conditional-not-taken"
+#             else:
+#                 inst_type = "direct"
+#             return int.from_bytes(target, byteorder='little',signed=True), will_jump, is_loop, inst_type
+
+
+#         target = None
+#         # TODO: should be replaced with a constant checking - very slow procedure.
+        
+#         #decoder = cap.Cs(cap.CS_ARCH_X86, cap.CS_MODE_64) 
+#         #decoder.detail = True
+#         #instructions = [i for i in decoder.disasm(code, inst_address)]
+#         #target = None
+
+#         #if len(instructions) != 1:
+#         #    raise Exception("Should be only a single instruction")
+        
+#         #instruction = instructions[0]
+#         if code[0] == 0xC3:  # RET
+#             inst_type = "ret"
+#             rsp = emulator.reg_read(ucc.UC_X86_REG_RSP)  # get pointer to the return address
+#             target_bytes = emulator.mem_read(rsp, 8)     # pointer dereference
+#             target = int.from_bytes(target_bytes, byteorder='little', signed=False)
+            
+#             # DEBUG
+#             if CONF.dbg_predictor:
+
+#         return target, True, False, inst_type
+
+    
+
+#     @staticmethod
+#     def decode(code: bytearray, flags: int, rcx: int) -> Tuple[int, bool, bool]:
+#         """
+#         Decodes the instruction encoded in `code` and, if it's a conditional jump,
+#         returns its expected target, whether it will jump to the target (based
+#         on the `flags` value), and whether it is a LOOP instruction
+#         """
+#         calculate_target = X86UnicornCond.jumps.get(code[0], (lambda _, __, ___:
+#                                                               ([0], False, False, False)))
+#         target, will_jump, is_loop, is_cond = calculate_target(code, flags, rcx)
+#         return int.from_bytes(target, byteorder='little', signed=True), will_jump, is_loop
+
+    
+#     def reset_model(self, start_of_round: bool = False):
+#         if start_of_round or CONF.x86_executor_enable_mwait_reset:
+#             self.cbp = X86UnicornCond.create_bp()
+#             self.btb = BTB(sets_number=pow(2,10), ways_number=12)
+#             self.phr = PathHistoryRegister(max_bits=388)
+#         return super().reset_model(start_of_round)
+
+#     def _checkpoint_micro_components(self) -> Dict[str, Any]:
+#         # NOTE: only need to backup PHR to enable speculative updates
+#         # the rest of the components aren't updated in speculation
+#         previous_phr = self.phr
+#         new_phr = copy.deepcopy(self.phr)
+#         self.phr = new_phr
+
+#         return {
+#             "cbp": self.cbp,
+#             "phr": previous_phr,
+#             "btb": self.btb
+#         }
+
+#     def _restore_micro_components(self, micro_components: Dict[str, Any]) -> None:
+#         self.cbp = micro_components["cbp"]
+#         # print("IN RESTORE: ", self.cbp.last_strong_to_weak)
+#         self.phr = micro_components["phr"]
+#         self.btb = micro_components["btb"]
+
+
+# class X86UnicornCondIndirect(X86UnicornIndirectSpec):
+#     """
+#     Contract for return cbp + ibp mispredicitons.
+#     simulates all conditional and indirect speculation paths. 
+#     """
+#     phr: PathHistoryRegister
+#     cond_btb: BTB
+#     cbp: ConditionalTAGE
+#     ibp: IndirectCombinedPredictor
+
+#     def __init__(self, *args):
+#         super().__init__(*args)
+        
+#         #
+#         phr_length = 388 # Indirector section 3.2
+#         self.phr = PathHistoryRegister(max_bits=phr_length) # joint PHR
+#         self.cond_btb = BTB(sets_number=pow(2,10), ways_number=12) 
+#         self.cbp = ConditionalTAGE(history_max_length=phr_length)
+#         self.ibp = IndirectCombinedPredictor(history_max_length=phr_length)
+    
+#     @staticmethod
+#     def speculate_instruction(emulator: Uc, address, size, model: UnicornModel) -> None:
+        
+#         # reached max spec. window? skip
+#         if model.curr_nesting > model.nesting:
+#             return
+
+#         # if the instruction is undefined, Unicorn will return a huge value as size
+#         # skip those
+#         if size > 15:  #NOTE: 15 bytes is max instr size on Intel
+#             return
+
+#         # decode the instruction
+#         code: bytearray = emulator.mem_read(address, size)
+
+#         target, instruction_type = X86UnicornIndirect.decode(emulator, code, address, size) #checks if a jump and kind of jmp.
+        
+#         # Flow: 
+#         # 1. First see if its a direct branch and if so update PHR and finish (no need to speculate). 
+#         # 2. If (conditional) => activate cond algorithm
+#         # 3. Else if (indirect) => activate indirect algorithm
+
+#         if instruction_type.startswith("direct") or instruction_type == "ret":
+#             if not model.in_speculation:
+#                 model.phr.update(address, target)
+#             return
+#         # Conditional case
+#         elif instruction_type.startswith("conditional"):
+#             X86UnicornCondIndirect.speculate_cond_branch(emulator, address, size, model)
+#         # Indirect case
+#         elif instruction_type.startswith("indirect"): 
+#             X86UnicornCondIndirect.speculate_indirect_branch(emulator, address, size, model, target, instruction_type)
+#         else:
+#             # Not a branch
+#             return
+
+#     @staticmethod
+#     def speculate_cond_branch(emulator: Uc, address, size, model: UnicornModel) -> None:
+#         if not isinstance(model, X86UnicornCondIndirect):
+#             raise ValueError("Unexpected model type in 'speculate_cond_branch'")
+        
+#         # Step 1: decode the instruction
+#         code: bytearray = emulator.mem_read(address, size)
+#         flags: int = emulator.reg_read(ucc.UC_X86_REG_EFLAGS) 
+#         rcx: int = emulator.reg_read(ucc.UC_X86_REG_RCX)
+#         target, will_jump, is_loop, is_cond = X86UnicornCond.decode_for_cond(emulator, code, flags, rcx, address)
+
+#         # Step 2: if not a branch => skip, o.w calc correct target
+#         if not target: 
+#             return
+        
+#         elif will_jump: 
+#             dest = address + size + target
+#         elif not will_jump:
+#             dest = address + size
+
+#         dest_if_taken = address+size+target
+
+#         # Step 3: predict branch direction
+#         address_ba = int2ba(address, length=PC_LENGTH, endian="little")
+#         btb_entry = model.cond_btb.search(address_ba)
+#         btb_miss = not btb_entry
+
+
+#         prediction = None
+#         if not btb_miss:
+#             prediction = model.cbp.predict(address, model.phr.register) # cond => predict
+#             pred, provider_index, confidence, altpred, altpred_index, altpred_confidence = prediction
+#         need_checkpoint = True
+
+#         if CONF.dbg_predictor:
+#             model.cond_btb.print_btb(model.code_execution_start) # Think its execution?
+#             model.cbp.print_cbp(model.code_execution_start)
+#         # Step 4: handle the prediction and decide how to continue
+
+#         # case 1: BTB Miss => predict "Not Taken"
+#         if btb_miss:
+#             need_checkpoint = will_jump # NOTE: for a btb miss, prediction would be "Not Taken"
+#             if not model.in_speculation and not will_jump: # Update here already since were on the correct path
+#                 model.cond_btb.allocate(address_ba, "conditional", dest_if_taken)
+#                 model.cbp.allocate_in_base_table(address, will_jump, dest_if_taken)
+
+#                 # DEBUG
+#                 if CONF.dbg_predictor:
+#                     model.cond_btb.print_btb(model.code_execution_start)
+#                     model.cbp.print_cbp(model.code_execution_start)
+
+#         # case 2: BTB hit + correct prediction
+#         if prediction and pred == will_jump:# and (confidence >= altpred_confidence):
+#             need_checkpoint = False
+
+#             if not model.in_speculation: # if nesting == 0
+#                 model.cbp.update(address, model.phr.register, dest_if_taken, will_jump,
+#                                  pred, provider_index, confidence, altpred, altpred_index, altpred_confidence)
+            
+#                 if will_jump:
+#                     model.phr.update(address, dest_if_taken) # Half & Half Observation 1.
+
+#                 # DEBUG
+#                 if CONF.dbg_predictor:
+#                     model.cond_btb.print_btb(model.code_execution_start)
+#                     model.cbp.print_cbp(model.code_execution_start)
+        
+#         # case 3: BTB hit + wrong prediction (but tracing is off)
+#         elif prediction and not model.tracer.enable_tracing:
+#             if not model.in_speculation: # if nesting == 0
+#                 model.cbp.update(address, model.phr.register, dest_if_taken, will_jump,
+#                                  pred, provider_index, confidence, altpred, altpred_index, altpred_confidence)
+            
+#                 if will_jump:
+#                     model.phr.update(address, dest_if_taken) # Half & Half Observation 1.
+
+#                 if btb_entry.target != dest_if_taken: # Need to correct entry
+#                     model.cond_btb.update(address_ba, "conditional", dest_if_taken)
+
+#                 # DEBUG
+#                 if CONF.dbg_predictor:
+#                     model.cond_btb.print_btb(model.code_execution_start)
+#                     model.cbp.print_cbp(model.code_execution_start)
+        
+#         if not model.tracer.enable_tracing: 
+#             if CONF.dbg_predictor:
+#             return
+    
+#         if not need_checkpoint:
+#             if CONF.dbg_predictor:
+#             return
+
+#         # case 4: if wer'e here, there must be a misprediction.
+#         will_update = not model.in_speculation
+
+        
+#         # Step 5: checkpoint and update at the checkpoint accordingly
+#         model.checkpoint(emulator, dest)
+
+#         if will_update: # if nesting == 0 
+#             micro_components = model.checkpoints[-1][-1] # the saved component for correct-path speculation.(we will rollback to this)
+           
+#             if btb_miss: # If Missed in BTB then only need to allocate in base table
+#                 micro_components["cond_btb"].allocate(address_ba, "conditional", dest_if_taken) 
+#                 micro_components["cbp"].allocate_in_base_table(address, will_jump, dest_if_taken) # 
+#             else:
+#                 micro_components["cbp"].update(address, micro_components["phr"].register, dest_if_taken, will_jump,
+#                                     pred, provider_index, confidence, altpred, altpred_index, altpred_confidence)
+
+#             if will_jump:
+#                 micro_components["phr"].update(address, dest_if_taken) # Half & Half Observation 1.
+
+#             # DEBUG
+#             if CONF.dbg_predictor:
+#                 if btb_miss:
+#                 micro_components["cond_btb"].print_btb(model.code_execution_start)
+#                 micro_components["cbp"].print_cbp(model.code_execution_start)
+
+#         if is_loop:
+#             # would be updated afterwards by uc
+#             emulator.reg_write(ucc.UC_X86_REG_RCX, rcx)
+
+#         model.curr_nesting += 1
+
+#         # Step 6: update rip to the incorrect direction to smulate a misprediction
+#         if will_jump:
+#             emulator.reg_write(ucc.UC_X86_REG_RIP, address + size) # don't take jump
+#         else:
+#             # Temp: speculative update of PHR
+#             model.phr.update(address, address+size+target)
+#             emulator.reg_write(ucc.UC_X86_REG_RIP, address + size + target) # take jump
+
+#     @staticmethod
+#     def speculate_indirect_branch(emulator: Uc, address, size, model: UnicornModel, target, instruction_type) -> None:
+
+#         if not isinstance(model, X86UnicornCondIndirect):
+#             raise ValueError("Unexpected model type in 'speculate_indirect_branch'")
+
+#         # decode the instruction
+#         code: bytearray = emulator.mem_read(address, size)
+
+
+#         following_instruction_addr = address + size
+#         jump_to_following_instruction = target == following_instruction_addr
+#         # print_and_append("log.txt","calculated target %s" % target)
+        
+#         #Would update predictor -- 
+#         prediction = model.ibp.predict(address, target, model.phr) # TODO: instead of boolean decision, handle branch target
+
+#         # mis-speculation
+#         need_checkpoint = model.tracer.enable_tracing and (prediction != target and prediction is not None)
+#         # for now: not updating on nested speculation
+#         will_update = not model.in_speculation
+
+#         if not need_checkpoint:
+#             if will_update:
+#                 model.ibp.update(address, target, jump_to_following_instruction, model.phr)
+#                 model.phr.update(address, target) 
+#             return
+        
+#         #correct path
+#         next_instr = target
+#         #TODO: handle nesting by applying the correct prediction first --- very dumb (but for doing different would have to backup predictor)
+#         model.checkpoint(emulator, next_instr)
+#         # update roll-back model with correct path.
+#         if will_update:
+#             micro_components = model.checkpoints[-1][-1]
+#             micro_components["ibp"].update(address, target, jump_to_following_instruction, micro_components["phr"])
+#             micro_components["phr"].update(address, target)
+
+#         model.curr_nesting += 1
+#         emulator.reg_write(ucc.UC_X86_REG_RIP, prediction)
+
+#     def _checkpoint_micro_components(self) -> Dict[str, Any]:
+#         """
+#         Collect the state of the micro-components that are not part of the emulator context.
+#         This is used to restore the state after rollback.
+#         """
+#         previous_phr = self.phr
+#         previous_cond_btb = self.cond_btb
+#         previous_ibp = self.ibp
+#         previous_cbp = self.cbp
+
+#         self.phr = copy.deepcopy(self.phr)
+#         self.cond_btb = copy.deepcopy(self.cond_btb)
+#         self.ibp = copy.deepcopy(self.ibp)
+#         self.cbp = copy.deepcopy(self.cbp)
+
+#         return {
+#             "phr": previous_phr,
+#             "cond_btb": previous_cond_btb,
+#             "ibp": previous_ibp,
+#             "cbp": previous_cbp
+#         }
+    
+#     # TODO: should maybe backup also the predictor
+#     def _restore_micro_components(self, micro_components: Dict[str, Any]) -> None:
+#         """
+#         Restore the state of the micro-components that are not part of the emulator context.
+#         This is used to restore the state after rollback.
+#         """
+#         self.phr = micro_components["phr"]
+#         self.cond_btb = micro_components["cond_btb"]
+#         self.ibp = micro_components["ibp"]
+#         self.cbp = micro_components["cbp"]
+
+#     def reset_model(self, start_of_round: bool = False):
+#         if start_of_round or CONF.x86_executor_enable_mwait_reset:
+#             phr_length = 388 # Indirector section 3.2
+#             self.phr = PathHistoryRegister(max_bits=phr_length) # joint PHR
+#             self.cond_btb = BTB(sets_number=pow(2,10), ways_number=12)
+#             self.ibp = IndirectCombinedPredictor(history_max_length=phr_length)
+#             self.cbp = ConditionalTAGE(history_max_length=phr_length)
+#         return super().reset_model(start_of_round)
+
+#     def reset_predictors(self):
+#         """ TODO: understand what this is used for and implement """
+#         pass
+
+
+# from ..helpers import PROF
+    
+
+# def _wrap_if_exists(cls, meth, label):
+#     if hasattr(cls, meth):
+#         orig = getattr(cls, meth)
+#         setattr(cls, meth, PROF.timed(label)(orig))
+#         return True
+#     return False
 
 
 class X86UnicornBpas(X86UnicornSpec):
+
 
     def __init__(self, *args):
         super().__init__(*args)
@@ -1196,10 +2795,8 @@ class X86UnicornDivOverflow(X86FaultModelAbstract):
             a: int = self.emulator.reg_read(ucc.UC_X86_REG_EAX)  # type: ignore
             d: int = self.emulator.reg_read(ucc.UC_X86_REG_EDX)  # type: ignore
             trimmed_result = (((d << 32) + a) // value)  # 0xffffffff%
-            # print(hex(a), hex(d), trimmed_result, 6070540370 % 0xffffffff)
             trimmed_remainder = (((d << 32) + a) % value)  # % 0xffffffff
             # self.emulator.reg_write(ucc.UC_X86_REG_RDX, 0)
-            # print(trimmed_remainder)
             self.emulator.reg_write(ucc.UC_X86_REG_RAX, trimmed_result)
             self.emulator.reg_write(ucc.UC_X86_REG_RDX, 0)
             return self.next_instruction_addr
@@ -1284,11 +2881,11 @@ class X86NonCanonicalAddress(X86FaultModelAbstract):
                 return
         return
 
-    def reset_model(self):
+    def reset_model(self, start_of_round: bool = False):
         self.faulty_instruction_addr = -1
         self.address_register = -1
         self.register_value = -1
-        return super().reset_model()
+        return super().reset_model(start_of_round)
 
 
 # ==================================================================================================
@@ -1550,8 +3147,6 @@ class X86UnicornVspecOps(X86FaultModelAbstract):
         """
         assert isinstance(model, X86UnicornVspecOps)
 
-        # print('current taints:', model.reg_taints, model.mem_taints)
-        # print('current instruction:', model.current_instruction)
 
         # reset observation set and src/dest registers
         # this must happen before we check if we can skip, otherwise trace_mem_access might
@@ -1594,8 +3189,6 @@ class X86UnicornVspecOps(X86FaultModelAbstract):
                         if op.dest:
                             mem_dest_regs.add(normalized)
             elif isinstance(op, FlagsOperand):
-                # print('read flags:', op.get_read_flags())
-                # print('write flags:', op.get_write_flags())
                 src_regs.update(op.get_read_flags())
                 model.curr_dest_regs.extend(op.get_write_flags())
             elif isinstance(op, AgenOperand):
@@ -1714,7 +3307,6 @@ class X86UnicornVspecOps(X86FaultModelAbstract):
                 model.curr_observation = {model.full_input_taint}
             observation_list = list(model.curr_observation)
             observation_list.sort()
-            # print('leaking observation', observation_list)
             observation_hash = hash(tuple(observation_list))
             # just append hash to trace, don't do normal memory access
             assert isinstance(model.tracer, UnicornTracer)
@@ -1912,11 +3504,11 @@ class x86UnicornVspecOpsGP(X86UnicornVspecOps, X86NonCanonicalAddress):
     def get_rollback_address(self) -> int:
         return self.fault_handler_addr
 
-    def reset_model(self):
+    def reset_model(self, start_of_round: bool = False):
         self.faulty_instruction_addr = -1
         self.address_register = -1
         self.register_value = -1
-        return super().reset_model()
+        return super().reset_model(start_of_round)
 
 
 class X86UnicornVspecAll(X86UnicornVspecOps):

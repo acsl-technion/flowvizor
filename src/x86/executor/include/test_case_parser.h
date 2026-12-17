@@ -24,7 +24,7 @@ typedef uint64_t symbol_args_t;
 typedef struct {
     actor_id_t owner;
     section_size_t size;
-    section_metadata_reserved_t reserved;
+    section_metadata_reserved_t reserved; //dispatch_table_size
 } tc_section_metadata_entry_t;
 
 typedef struct {
@@ -50,10 +50,12 @@ typedef struct {
     size_t symbol_table_size;
     size_t metadata_size;
     size_t sections_size;
+    size_t dispatch_tables_size;
     actor_metadata_t *actor_table;
     tc_symbol_entry_t *symbol_table;
     tc_section_metadata_entry_t *metadata;
     tc_section_t *sections;
+    tc_section_t *dispatch_table;
 } test_case_t;
 
 extern test_case_t *test_case;

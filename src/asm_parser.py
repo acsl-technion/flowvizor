@@ -66,8 +66,10 @@ class AsmParserGeneric(AsmParser):
 
         # update line list after patching
         patched_lines = []
+
         with open(asm_file, 'r') as patched:
             org_line_num = 0
+
             for patched_line_num, p_line in enumerate(patched):
                 o_line_obj = self.lines[org_line_num]
                 o_line = o_line_obj.str.strip().lower()
@@ -98,22 +100,21 @@ class AsmParserGeneric(AsmParser):
 
         # parse lines and create their object representations
         for func_name, bbs in test_case_map.items():
-            # print(func_name)
             actor = test_case.actors[function_owners[func_name]]
             func = Function(func_name, actor)
             test_case.functions.append(func)
 
             for bb_name, lines in bbs.items():
-                # print(">>", bb_name)
                 bb = BasicBlock(bb_name)
                 func.append(bb)
 
                 terminators_started = False
                 for line in lines:
-                    # print(f"    {line}")
                     inst = self.parse_line(line.clean_str, line.line_num, self.instruction_map)
                     inst.line_num = line.line_num
-                    if inst.control_flow and not self.target_desc.is_call(inst):
+                    # TODO: add a check about a call alternative (push before)
+                    # NOTE: achieved it in the ugliest way with is_instrumentation
+                    if inst.control_flow and not self.target_desc.is_direct_call(inst) and not inst.is_instrumentation:
                         terminators_started = True
                         bb.insert_terminator(inst)
                     else:
@@ -184,6 +185,7 @@ class AsmParserGeneric(AsmParser):
             else:
                 instruction_map[spec.name] = [spec]
 
+            # NOTE: feels like it should been outside of the loop, but it is not
             # add an entry for direct opcodes
             opcode_spec = InstructionSpec()
             opcode_spec.name = "opcode"

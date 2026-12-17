@@ -16,11 +16,12 @@ SPDX-License-Identifier: MIT
 """
 from __future__ import annotations
 from abc import ABC, abstractmethod
-from typing import List, Tuple, Optional, Set, Dict
+from typing import List, Tuple, Optional, Set, Dict, Any
 from collections import defaultdict
 
 import copy
 import re
+import traceback
 
 import unicorn as uc
 from unicorn import Uc, UcError, UC_MEM_WRITE, UC_MEM_READ, UC_SECOND_SCALE, UC_HOOK_MEM_READ, \
@@ -44,6 +45,8 @@ StoreLogEntry = Tuple[int, bytes]
 
 UcPointer = int
 """ pointer to a memory address within the Unicorn emulator instance """
+
+checkpoint = 0
 
 
 class UnicornTargetDesc:
@@ -98,7 +101,7 @@ class UnicornTracer(Tracer):
         self.enable_tracing = False
 
     def produce_trace(self, model: Model) -> CTrace:
-        # make the trace reproducible by normalizing the addresses
+        # make the trace reproducible by normalizing the addresses - why don't you do so in the executor?
         normalized_trace: List[int] = []
         for val in self.trace:
             if model.code_start <= val and val < model.code_end:
@@ -149,10 +152,11 @@ class UnicornTracer(Tracer):
     def observe_instruction(self, address: int, size: int, model: UnicornModel) -> None:
         self.LOG.dbg_model_instruction(address, model)
 
-        if model.in_speculation:
+        if model.in_speculation: #NOTE: why?
             return
 
         if model.execution_tracing_enabled:
+            # TODO: check about here
             normalized_address = address - model.code_start
             self.execution_trace.append(TracedInstruction(normalized_address, []))
             self.instruction_id = len(self.execution_trace) - 1
@@ -183,7 +187,6 @@ class L1DTracer(UnicornTracer):
     def add_mem_address_to_trace(self, address, model):
         page_offset = (address & 0b111111000000) >> 6
         cache_set_index = 0x8000000000000000 >> page_offset
-        # print(f"{cache_set_index:064b}")
         if model.in_speculation:
             self.trace[1] |= cache_set_index
         else:
@@ -329,6 +332,7 @@ class UnicornModel(Model, ABC):
     # speculation control
     in_speculation: bool = False
     nesting: int = 0
+    curr_nesting: int = 0
     speculation_window: int = 0
     previous_context = None
 
@@ -369,9 +373,7 @@ class UnicornModel(Model, ABC):
         """
         Executes the test case with the inputs, and returns the corresponding contract traces
         """
-        self.execution_tracing_enabled = True
         ctraces, _ = self._execute_test_case(inputs, nesting)
-        self.execution_tracing_enabled = False
         return ctraces
 
     def trace_test_case_with_taints(self, inputs, nesting):
@@ -398,7 +400,7 @@ class UnicornModel(Model, ABC):
         return normalized_trace
 
     @abstractmethod
-    def reset_model(self):
+    def reset_model(self, start_of_round: bool = False):
         pass
 
     @abstractmethod
@@ -482,7 +484,7 @@ class UnicornSeq(UnicornModel):
     faulty_area: UcPointer  # the base address of the faulty area
     reg_init_area: UcPointer  # the base address of the register initialization area
     stack_base: UcPointer  # the base address of the stack at the beginning of the test case
-
+    dispatch_table_area: UcPointer  # the base address of the dispatch table area
     # ISA-specific fields
     architecture: Tuple[int, int]  # (UC_ARCH, UC_MODE)
     flags_id: int  # the Unicorn constant corresponding to the flags register for the given ISA
@@ -497,7 +499,7 @@ class UnicornSeq(UnicornModel):
         "BR": [13],
         "UD": [10],
         "PF": [12, 13],
-        "GP": [6, 7],
+        "GP": [6, 7, 8],
         "assist": [12, 13],
     }
     had_arch_fault: bool = False
@@ -514,7 +516,7 @@ class UnicornSeq(UnicornModel):
         self.main_area = get_sandbox_addr(sandbox_base, "main")
         self.faulty_area = get_sandbox_addr(sandbox_base, "faulty")
         self.reg_init_area = get_sandbox_addr(sandbox_base, "reg_init")
-        self.stack_base = self.faulty_area - 8
+        self.stack_base = get_sandbox_addr(sandbox_base,"sp") #Update here to be persistent
 
         # taint tracking (actual values are set by ISA-specific subclasses)
         self.initial_taints = []
@@ -527,7 +529,8 @@ class UnicornSeq(UnicornModel):
             else:
                 raise NotSupportedException(f"Fault type {fault} is not supported")
 
-    def reset_model(self):
+    def reset_model(self, start_of_round: bool = False) -> None:
+        self.curr_nesting = 0
         self.checkpoints = []
         self.in_speculation = False
         self.speculation_window = 0
@@ -562,12 +565,15 @@ class UnicornSeq(UnicornModel):
 
         # create a complete binary
         code = b''
+        # Changed here the start of the test case code
+        START_OF_TC= 0x27C
         for section in sections:
-            code += section
-            padding = SANDBOX_CODE_SIZE - (len(section) % SANDBOX_CODE_SIZE)
+            updated_section = b"\x90" * START_OF_TC + section
+            code += updated_section
+            padding = SANDBOX_CODE_SIZE - (len(updated_section) % SANDBOX_CODE_SIZE)
             code += b'\x90' * padding  # fill with NOPs
         self.code_end = self.code_start + len(code)
-        self.exit_addr = self.code_start + main_actor.elf_section.size - 1
+        self.exit_addr = self.code_execution_start + main_actor.elf_section.size - 1
 
         # sandbox data bounds
         self.data_start = get_sandbox_addr(self.sandbox_base, "start")
@@ -584,22 +590,32 @@ class UnicornSeq(UnicornModel):
             # write machine code to be emulated to memory
             emulator.mem_write(self.code_start, code)
 
+            # write the dispatch table to memory
+            for actor_id,actor in enumerate(actors):
+                s_base = self.sandbox_base
+                a_base = s_base + actor_id * SANDBOX_DATA_SIZE  # actor's sandbox base
+                if False: #TODO: remove when debugging
+                    # TODO: put the dispatch table in a correct place (for each section)
+                    emulator.mem_write(get_sandbox_addr(a_base, "dispatch_table"), test_case.dispatch_table[actor_id])
+
+
             # set up callbacks
-            emulator.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, self.trace_mem_access, self)
-            emulator.hook_add(UC_HOOK_MEM_UNMAPPED, self.trace_mem_access, self)
-            emulator.hook_add(UC_HOOK_CODE, self.instruction_hook, self)
+            emulator.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, self.trace_mem_access, self) # hook for memory(read|write)
+            emulator.hook_add(UC_HOOK_MEM_UNMAPPED, self.trace_mem_access, self) # hook for memory (umapped access? -- exeception)
+            emulator.hook_add(UC_HOOK_CODE, self.instruction_hook, self) # hook for code
 
             self.emulator = emulator
 
         except UcError as e:
-            self.LOG.error("[UnicornModel:load_test_case] %s" % e)
+            error_trace = traceback.format_exc()
+            self.LOG.error("[UnicornModel:load_test_case] %s  %s" % (e, error_trace))
 
         # set the fault handler address
         fh_id = self.target_desc.macro_specs["fault_handler"].type_
         for symbol in test_case.symbol_table:
             if symbol.type_ == fh_id:
                 assert symbol.aid == 0, "Fault handler must be in the main actor"
-                self.fault_handler_addr = symbol.offset + self.code_start
+                self.fault_handler_addr = symbol.offset + self.code_execution_start
                 break
         else:
             self.fault_handler_addr = self.exit_addr
@@ -633,19 +649,26 @@ class UnicornSeq(UnicornModel):
         taints = []
         self.local_coverage = \
             defaultdict(int) if CONF.coverage_type == "model_instructions" else None
-
+        
+        reset_index = len(inputs)//2 if self.reset_in_middle and len(inputs) % 2 == 0 else len(inputs)
+        checkpoint_prev=0
         for index, input_ in enumerate(inputs):
             self.LOG.dbg_model_header(index)
 
             self._load_input(input_)
-            self.reset_model()
-            start_address = self.code_start
+            self.reset_model(index % reset_index == 0) # start of round
+            start_address = self.code_execution_start
             while True:
                 self.pending_fault_id = 0
 
                 # make sure that the actor is synchronized with the current address
-                aid = (start_address - self.code_start) // SANDBOX_CODE_SIZE
-                self.current_actor = self.test_case.get_actor_by_id(aid)
+                aid = (start_address - self.code_execution_start) // SANDBOX_CODE_SIZE
+                
+                # NOTE: for handling invalid addresses fetch.
+                try:
+                    self.current_actor = self.test_case.get_actor_by_id(aid)
+                except Exception as e:
+                    break
 
                 # check if we're re-entering into the exit address
                 if not self.in_speculation and self.exit_reached(start_address):
@@ -693,7 +716,6 @@ class UnicornSeq(UnicornModel):
 
                 # otherwise, we're done with this execution
                 break
-
             # Special Case: Execution in mismatch_check_mode
             # Instead of the contract trace, store the values of registers after execution
             if self.mismatch_check_mode:
@@ -706,12 +728,12 @@ class UnicornSeq(UnicornModel):
             contract_traces.append(self.tracer.produce_trace(self))
             execution_traces.append(self.tracer.get_execution_trace())
             taints.append(self.taint_tracker.get_taint())
+            checkpoint_prev = checkpoint
 
         # update coverage
         if self.local_coverage is not None:
             for inst_name in self.local_coverage.keys():
                 self.instruction_coverage[inst_name] += 1
-
         return contract_traces, taints
 
     def exit_reached(self, address) -> bool:
@@ -747,6 +769,7 @@ class UnicornSeq(UnicornModel):
         self.print_state()
         self.LOG.error(f"Unexpected exception {errno} {self.err_to_str(errno)}", print_last_tb=True)
 
+    #called before the emulation of the instruction.
     @staticmethod
     def instruction_hook(emulator: Uc, address: int, size: int, model) -> None:
         # terminate execution if the exit instruction is reached
@@ -757,10 +780,10 @@ class UnicornSeq(UnicornModel):
         # preserve context and trace the instruction
         model.previous_context = model.emulator.context_save()
         aid = model.current_actor.id_
-        section_start = model.code_start + SANDBOX_CODE_SIZE * aid
+        section_start = model.code_execution_start + SANDBOX_CODE_SIZE * aid
         model.current_instruction = model.test_case.address_map[aid][address - section_start]
-        model.trace_instruction(emulator, address, size, model)
-
+        model.trace_instruction(emulator, address, size, model) #NOTE: trace the instruction
+        
         # collect coverage
         if model.local_coverage is not None:
             if not model.current_instruction.is_instrumentation:
@@ -778,7 +801,8 @@ class UnicornSeq(UnicornModel):
 
     @staticmethod
     def trace_instruction(emulator, address, size, model) -> None:
-        model.taint_tracker.start_instruction(model.current_instruction)
+        # NOTE: Unicorn executes the instruction by itself
+        model.taint_tracker.start_instruction(model.current_instruction) # NOTE: start taint tracking
         model.tracer.observe_instruction(address, size, model)
         # speculate_instruction is empty for seq, nonempty in subclasses
         model.speculate_instruction(emulator, address, size, model)
@@ -786,6 +810,11 @@ class UnicornSeq(UnicornModel):
 
     @staticmethod
     def trace_mem_access(emulator, access, address: int, size, value, model):
+        sp_addr = get_sandbox_addr(model.sandbox_base, "sp")
+        sp_end = get_sandbox_addr(model.sandbox_base, "stack_end")
+        if address >= sp_addr and address < sp_end:
+            # DO not track indirect dispatch table accesses
+            return
         model.taint_tracker.track_memory_access(address, size, access == UC_MEM_WRITE)
         model.tracer.observe_mem_access(access, address, size, value, model)
         # speculate_mem_access is empty for seq, nonempty in subclasses
@@ -855,6 +884,7 @@ class UnicornSpec(UnicornSeq):
         self.checkpoints = []
         self.store_logs = []
         self.latest_rollback_address = 0
+        self.allow_speculative_updates = False
         super().__init__(*args)
 
     @staticmethod
@@ -868,7 +898,7 @@ class UnicornSpec(UnicornSeq):
     @staticmethod
     def trace_instruction(emulator, address, size, model: UnicornSpec) -> None:
         if model.in_speculation:
-            model.speculation_window += 1
+            model.speculation_window += 1 # NOTE: here speculation_window being updated
             # rollback on a serializing instruction
             if model.current_instruction.name in model.uc_target_desc.barriers:
                 emulator.emu_stop()
@@ -878,20 +908,38 @@ class UnicornSpec(UnicornSeq):
                 emulator.emu_stop()
 
         UnicornSeq.trace_instruction(emulator, address, size, model)
+    
+    # TODO: override
+    def _checkpoint_micro_components(self) -> Dict[str, Any]:
+        """
+        Collect the state of the micro-components that are not part of the emulator context.
+        This is used to restore the state after rollback.
+        """
+        return {}
+    # TODO: should maybe backup also the predictor
+    def _restore_micro_components(self, micro_components: Dict[str, Any]) -> None:
+        """
+        Restore the state of the micro-components that are not part of the emulator context.
+        This is used to restore the state after rollback.
+        """
+        pass
 
     def checkpoint(self, emulator: Uc, next_instruction):
+        global checkpoint 
+        checkpoint += 1
         flags = emulator.reg_read(self.uc_target_desc.flags_register)
         context = emulator.context_save()
         spec_window = self.speculation_window
-        self.checkpoints.append((context, next_instruction, flags, spec_window))
+        micro_components = self._checkpoint_micro_components()
+        self.checkpoints.append((context, self.previous_context, next_instruction, flags, spec_window, self.curr_nesting, micro_components))
         self.store_logs.append([])
         self.in_speculation = True
         self.taint_tracker.checkpoint()
 
     def rollback(self) -> int:
         # restore register values
-        state, next_instr, flags, spec_window = self.checkpoints.pop()
-        if not self.checkpoints:
+        state, self.previous_context, next_instr, flags, spec_window, self.curr_nesting, micro_components = self.checkpoints.pop()
+        if self.curr_nesting == 0:
             self.in_speculation = False
 
         self.LOG.dbg_model_rollback(next_instr, self.code_start)
@@ -913,11 +961,12 @@ class UnicornSpec(UnicornSeq):
         # restore the taint tracking
         self.taint_tracker.rollback()
 
+        self._restore_micro_components(micro_components)
         # restart without misprediction
         return next_instr
 
-    def reset_model(self):
-        super().reset_model()
+    def reset_model(self, start_of_round: bool = False) -> None:
+        super().reset_model(start_of_round)
         self.latest_rollback_address = 0
 
 
@@ -982,7 +1031,6 @@ class BaseTaintTracker(TaintTrackerInterface):
     # State management methods
     def reset(self, initial_observations) -> None:
         """ Reset the taint tracker state """
-        # print("=============")
         self.initial_observations = initial_observations
         self.flag_deps = {}
         self.reg_deps = {}
@@ -994,6 +1042,7 @@ class BaseTaintTracker(TaintTrackerInterface):
         """ Save the current state of the taint tracker """
         if self._instruction:
             self._finalize_instruction()
+        global counter
         self.checkpoints.append((copy.deepcopy(self.flag_deps), copy.deepcopy(self.reg_deps),
                                  copy.deepcopy(self.mem_deps)))
 
@@ -1026,7 +1075,6 @@ class BaseTaintTracker(TaintTrackerInterface):
             self._finalize_instruction()
 
         # restart the tracking
-        # print("-----------------------------------")
         self._instruction = instruction
         self.src_regs = set()
         self.src_flags = set()
@@ -1057,6 +1105,10 @@ class BaseTaintTracker(TaintTrackerInterface):
                 for sub_op in re.split(r'\+|-|\*| ', op.value):
                     if sub_op and sub_op in self.target_desc.reg_normalized:
                         self.mem_address_regs.add(self.target_desc.reg_normalized[sub_op])
+                        # NOTE: wrap up for indirect jmp that reads from memory (but memory access is not being tracked) - should probably be AgenOperand
+                        if instruction.control_flow:
+                            self.src_regs.add(self.target_desc.reg_normalized[sub_op])
+
             elif isinstance(op, AgenOperand):
                 # LEA operand: record the names of the address registers
                 # Note that we record the names in self.src_regs, because it's not a memory access
@@ -1094,6 +1146,7 @@ class BaseTaintTracker(TaintTrackerInterface):
 
         :raises AssertionError: if called before start_instruction
         """
+
         inst = self._instruction
         assert inst, "_finalize_instruction called before start_instruction"
         inst_name = inst.name.lower()
@@ -1126,25 +1179,17 @@ class BaseTaintTracker(TaintTrackerInterface):
             else:
                 self.mem_deps[mem] = copy.copy(src_dependencies)
                 self.mem_deps[mem].add(mem)
-        # print(self.dest_regs, self.src_regs)
-        # print(self.dest_flags, self.src_flags)
-        # print(self.dest_mems, self.src_mems)
-        # print(self.reg_deps)
-        # print(self.flag_deps)
-        # print(self.mem_deps)
 
         # Workaround for REP instructions with implicit RCX dependency
         if "rep" in inst_name and "C" in self.src_regs and self.pending_taint:
             self.pending_taint.add('C')
 
         # Update taints
-        # print(self.pending_taint)
         for label in self.pending_taint:
             if label.startswith("0x"):
                 self.tainted_labels.update(self.mem_deps.get(label, {label}))
             else:
                 self.tainted_labels.update(self.reg_deps.get(label, {label}))
-        # print(self.tainted_labels)
 
         # Identify if the instruction overrides previous dependencies
         # (so far we consider only two such case: MOV and LEA)
@@ -1213,7 +1258,6 @@ class BaseTaintTracker(TaintTrackerInterface):
         tainted_positions = []
         register_start = taint[0].dtype.fields['gpr'][1] // 8
         simd_start = taint[0].dtype.fields['simd'][1] // 8
-
         for label in self.tainted_labels:
             if label.startswith('0x'):
                 # memory address
@@ -1233,8 +1277,6 @@ class BaseTaintTracker(TaintTrackerInterface):
                         self._simd_registers.index(self.uc_target_desc.reg_decode[label]) * 2
                     tainted_positions.append(input_offset)
                     tainted_positions.append(input_offset + 1)
-                # else:
-                # print(f"Register {label} is not tracked")
 
         tainted_positions = list(dict.fromkeys(tainted_positions))
         tainted_positions.sort()

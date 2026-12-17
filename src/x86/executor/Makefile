@@ -54,8 +54,8 @@ else
 endif
 endif
 	make -C $(KDIR) M=$(PWD) modules 2>&1 | grep -vE $(GREP_FILTER)
-
 clean:
+	@./enable-msr.sh
 	make -C $(KDIR) M=$(PWD) clean
 
 install:

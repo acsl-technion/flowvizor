@@ -21,6 +21,8 @@
 #define UNDERFLOW_PAD_SIZE (4096 - MACRO_STACK_SIZE)
 #define MAIN_AREA_SIZE     4096
 #define FAULTY_AREA_SIZE   4096
+#define STACK_AREA_SIZE    4096
+#define DISPATCH_TABLE_SIZE 4096
 #define REG_INIT_AREA_SIZE 320 // 8 64-bit GPRs + 8 256-bit YMMs
 #define OVERFLOW_PAD_SIZE  (4096 - REG_INIT_AREA_SIZE)
 
@@ -28,32 +30,36 @@
 #define L1D_PRIMING_OFFSET 0
 #define STORED_RSP_OFFSET  (L1D_PRIMING_AREA_SIZE)
 #define MEASUREMENT_OFFSET (STORED_RSP_OFFSET + 8)
-#define NESTED_FAULT_OFFSET (MEASUREMENT_OFFSET + sizeof(measurement_t))
-
+#define NESTED_FAULT_OFFSET (MEASUREMENT_OFFSET +56) // sizeof(measurement_t))
+#define MONITORED_VAR_OFFSET (NESTED_FAULT_OFFSET + 16)//nested + space
 // offset of util_t w.r.t. the base of main_area of the main actor
 #define UTIL_REL_TO_MAIN (L1D_PRIMING_AREA_SIZE + 4096 + UNDERFLOW_PAD_SIZE + MACRO_STACK_SIZE)
 
 // offsets w.r.t. the base of main_area of the current actor (r14 will contain the base)
 #define MACRO_STACK_TOP_OFFSET (UNDERFLOW_PAD_SIZE)
 #define MAIN_AREA_OFFSET       0
-#define FAULTY_AREA_OFFSET     (MAIN_AREA_SIZE)
-#define REG_INIT_OFFSET        (FAULTY_AREA_OFFSET + FAULTY_AREA_SIZE)
+#define FAULTY_AREA_OFFSET     (MAIN_AREA_SIZE) //Highest ADDRESS of stack
+#define STACK_AREA_OFFSET      (FAULTY_AREA_OFFSET + FAULTY_AREA_SIZE) //LOWEST ADDRESS of stack
+#define DISPATCH_TABLE_OFFSET (STACK_AREA_OFFSET + STACK_AREA_SIZE)
+#define REG_INIT_OFFSET        (DISPATCH_TABLE_OFFSET + DISPATCH_TABLE_SIZE)
 #define OVERFLOW_PAD_OFFSET    (REG_INIT_OFFSET + REG_INIT_AREA_SIZE)
-#define LOCAL_RSP_OFFSET       (FAULTY_AREA_OFFSET - 8)
+#define LOCAL_RSP_OFFSET       (STACK_AREA_OFFSET + STACK_AREA_SIZE - 8) //NOTE: here rsp is set (from highest of STACK_AREA_OFFSET -8)
 
 // area page IDs
 #define MAIN_PAGE_ID (MACRO_STACK_SIZE + UNDERFLOW_PAD_SIZE) / PAGE_SIZE
-#define FAULTY_PAGE_ID (MACRO_STACK_SIZE + UNDERFLOW_PAD_SIZE + MAIN_AREA_SIZE) / PAGE_SIZE
+#define FAULTY_PAGE_ID (MACRO_STACK_SIZE + UNDERFLOW_PAD_SIZE + MAIN_AREA_SIZE+STACK_AREA_SIZE) / PAGE_SIZE
 
 /// @brief Utility data structure used by various primitives in the test case.
 ///        Must be allocated strictly before the main actor data as its code accesses
 ///        fields of util_t by using constant offsets from the base of its main_area.
 typedef struct {
-    uint8_t l1d_priming_area[L1D_PRIMING_AREA_SIZE];
-    uint64_t stored_rsp;              // stores the stack pointer before calling the test case
-    measurement_t latest_measurement; // measurement results
-    uint64_t nested_fault;            // non-zero if a fault occurs during a fault handler
-    uint8_t unused[4096 - 16 - sizeof(measurement_t)];
+    uint8_t l1d_priming_area[L1D_PRIMING_AREA_SIZE];//equal to 0
+    uint64_t stored_rsp;  //8            // stores the stack pointer before calling the test case
+    measurement_t latest_measurement; // measurement results //56
+    uint64_t nested_fault; //8
+    uint64_t space; //unused //8
+    uint64_t monitored_var;  //8           // non-zero if a fault occurs during a fault handler
+    uint8_t unused[4096 - 32 - sizeof(measurement_t)]; //NOTE: changed from 16 to 32
 } __attribute__((packed)) util_t;
 
 /// @brief Data structure representing the memory accessible by the actor's code
@@ -62,6 +68,8 @@ typedef struct {
     uint8_t underflow_pad[UNDERFLOW_PAD_SIZE]; // zero-initialized region for accidental underflows
     uint8_t main_area[MAIN_AREA_SIZE];         // first input page; does not cause faults
     uint8_t faulty_area[FAULTY_AREA_SIZE];     // second input page; causes a (configurable) fault
+    uint8_t stack_area[STACK_AREA_SIZE];        // page used for stack
+    uint8_t dispatch_table[DISPATCH_TABLE_SIZE];    // page used for the dispatch table
     uint8_t reg_init_area[REG_INIT_AREA_SIZE]; // region for initializing registers
     uint8_t overflow_pad[OVERFLOW_PAD_SIZE];   // zero-initialized region for accidental overflows
 } __attribute__((packed)) actor_data_t;
@@ -71,7 +79,7 @@ typedef struct {
 // =================================================================================================
 #define MAX_EXPANDED_SECTION_SIZE (0x1000 * 2)
 #define MAX_EXPANDED_MACROS_SIZE  (0x1000)
-
+    
 typedef struct {
     uint8_t section[MAX_EXPANDED_SECTION_SIZE];
     uint8_t macros[MAX_EXPANDED_MACROS_SIZE];

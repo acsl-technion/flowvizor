@@ -4,7 +4,7 @@ File: Global classes that provide service to all Revizor modules
 Copyright (C) Microsoft Corporation
 SPDX-License-Identifier: MIT
 """
-
+import time
 import xxhash
 from datetime import datetime
 from typing import NoReturn, Dict, List
@@ -25,6 +25,16 @@ PURPLE = '\033[33;35m'
 CYAN = '\033[33;36m'
 GRAY = '\033[33;37m'
 COL_RESET = "\033[0m"
+
+counters_ids = {0: "L1_HITS",
+    1: "UOPS_ISSUED_ANY",
+    2: "UOPS_RETIRED_ANY",
+    3: "MISPREDICTION_RECOVERY_CYCLES",
+    4: "BR_MISP_RETIRED_ALL",
+    5: "HW_INTERRUPTS_RECEIVED",
+    6: "SMI_INTERRUPTS_RECEIVED",
+    7: "DECODE_REDIRECTS",
+    8: "BR_MISP_RETIRED_COND_NTAKEN"}
 
 
 class StatisticsCls:
@@ -141,6 +151,13 @@ class Logger:
     dbg_coverage: bool = False
     dbg_generator: bool = False
     dbg_priming: bool = False
+    dbg_filters: bool = False
+    dbg_dump_traces_per_rep: bool = False
+
+    # For evaluation purposes
+    current_out_file: str = ""
+    is_in_obs_filtering: bool = False
+    is_in_spec_filtering: bool = False
 
     def __init__(self) -> None:
         self.__dict__ = self._borg_shared_state
@@ -233,6 +250,8 @@ class Logger:
             self.line_ending = '\n' if CONF.multiline_output else ''
             self.redraw_mode = False if CONF.multiline_output else True
             self.start_time = start_time
+            self.start_time_model = start_time
+            self.end_time_model = start_time
         self.inform("fuzzer", start_time.strftime('Starting at %H:%M:%S'))
 
     def fuzzer_start_round(self, round_id):
@@ -292,14 +311,14 @@ class Logger:
                 print("================================ Statistics ================================"
                       "===\n")
                 print(STAT)
-            print(f"Duration: {(now - self.start_time).total_seconds():.1f}")
+            print(f"Duration: {(self.end_time_model - self.start_time_model).total_seconds():.3f}")
             print(datetime.today().strftime('Finished at %H:%M:%S'))
 
     def trc_fuzzer_dump_traces(self, model: Model, inputs, htraces, reference_htraces, ctraces,
-                               nesting: int):
+                               nesting: int, n_reps: int = 0):
         if not __debug__:
             return
-        if not self.dbg_dump_htraces and not self.dbg_dump_ctraces:
+        if not self.dbg_dump_htraces and not self.dbg_dump_ctraces and not self.dbg_dump_traces_per_rep:
             return
         if not htraces:  # might be empty due to tracing errors
             return
@@ -310,7 +329,6 @@ class Logger:
                 htraces[i] = reference_htraces[i]
 
         print("\n================================ Collected Traces =============================")
-
         if CONF.contract_observation_clause == 'l1d':
             for i in range(len(htraces)):
                 if i > 100 and not self.dbg_dump_traces_unlimited:
@@ -330,17 +348,49 @@ class Logger:
             if i > 100 and not self.dbg_dump_traces_unlimited:
                 self.warning("fuzzer", "Trace output is limited to 100 traces")
                 break
-            ctrace_full = model.dbg_get_trace_detailed(inputs[i], nesting)
+            if not CONF.executor_only:
+                ctrace_full = model.dbg_get_trace_detailed(inputs[i], nesting) # calculates only alone
             print(f"- Input {i}:")
             if self.dbg_dump_ctraces:
-                print(f"  CTr: {ctrace_colorize(ctrace_full) if CONF.color else ctrace_full} "
-                      f"| Hash: {ctraces[i]}")
+                # print(f"  CTr: {ctrace_colorize(ctrace_full) if CONF.color else ctrace_full} "
+                #       f"| Hash: {ctraces[i]}")
+                print(f"| Hash: {ctraces[i]}")
             if self.dbg_dump_htraces:
                 print(f"  HTr:\n{pretty_htrace(htraces[i], offset='    ')}", end="")
             if CONF.color and htraces[i].perf_counters_max[0] > htraces[i].perf_counters_max[1]:
                 print(f"  Feedback: {YELLOW}{htraces[i].perf_counters_max}{COL_RESET}")
             else:
-                print(f"  Feedback: {htraces[i].perf_counters_max}")
+                
+                print(htraces[i].perf_counters)
+        
+
+        # print the distribution of paths:
+        if self.dbg_dump_traces_per_rep:
+            traces_per_rep = [[htraces[input_id].raw[rep].item() for input_id in range(len(inputs))] for rep in range(n_reps)]
+            traces_per_rep = map(tuple, traces_per_rep)
+            counter_traces_per_rep =[[tuple(htraces[input_id].perf_counters[rep]) for input_id in range(len(inputs))] for rep in range(n_reps)]
+            counter_traces_per_rep = map(tuple, counter_traces_per_rep)
+
+            counter = Counter(traces_per_rep)
+            traces_distribution = sorted(counter.items(), key=lambda x: x[1], reverse=True)
+            counter = Counter(counter_traces_per_rep)
+            counter_traces_distribution = sorted(counter.items(), key=lambda x: x[1], reverse=True)
+
+            final_str = "Distribution of traces per-rep:\n\n"
+            for i, (trace_seq, c) in enumerate(traces_distribution):
+                s = "\n".join(
+                    [f"[{input_id:>3}]  {format(t ,'064b').replace('0', '.').replace('1', '^')}"
+                      for input_id, t in enumerate(trace_seq)]
+                )
+                final_str += f"Option {i+1} (count={c}):\n" + s + "\n" 
+                
+            # final_str += "\nDistribution of counters per-rep:\n\n"
+            # for i, (counters_seq, c) in enumerate(counter_traces_distribution):
+            #     s = "\n".join([f"{c}" for c in counters_seq])
+            #     final_str += f"Option {i+1} (count={c}):\n" + s + "\n" 
+
+            print(final_str)
+                
         self.dbg_model = org_debug_state
 
     def dbg_fuzzer_dump_architectural_traces(self, hardware_regs: List[List[int]],
@@ -447,20 +497,38 @@ class Logger:
             return
         if not self.dbg_executor_raw:
             return
+        if (self.is_in_obs_filtering or self.is_in_spec_filtering) and not self.dbg_filters:
+            return
 
+
+        if self.is_in_spec_filtering and not CONF.executor_only:
+            print("Speculation filter traces:")
+        elif self.is_in_obs_filtering and not CONF.executor_only:
+            print("Observation filter traces:")
+        elif not CONF.executor_only:
+            print("Normal traces:")
+
+        out = ""
         counters = {}
         for input_id in range(len(all_traces)):
             if input_id not in counters:
                 counters[input_id] = Counter()
             for m_id in range(len(all_traces[0])):
                 counters[input_id][all_traces[input_id][m_id]] += 1
-        print("Collected raw traces:")
+        out += "Collected raw traces:\n"
         for input_id in range(len(all_traces)):
             for m_id in range(len(all_traces[0])):
                 t = all_traces[input_id][m_id]
                 c = counters[input_id][t]
             for t, c in sorted(counters[input_id].items()):
-                print(f"{input_id:03}, {pretty_trace(t)}, {t:20}, {c:5}")
+                out += f"{input_id:03}, {pretty_trace(t)}, {t:20}, {c:5}\n"
+        
+        if CONF.executor_only and self.current_out_file != "": # print traces to outfile
+            with open(self.current_out_file, "w") as f:
+                f.write(out)
+        else:
+            print(out)
+
 
     # ==============================================================================================
     # Model
@@ -498,7 +566,7 @@ class Logger:
         if not self.dbg_model:
             return
 
-        section_offset = address - (model.code_start + model.current_actor.id_ * SANDBOX_CODE_SIZE)
+        section_offset = address - (model.code_execution_start + model.current_actor.id_ * SANDBOX_CODE_SIZE)
         address_map = model.test_case.address_map[model.current_actor.id_]
         if section_offset not in address_map:
             return
@@ -512,7 +580,7 @@ class Logger:
 
         code_offset = address - model.code_start
         if model.in_speculation:
-            name = f"[transient, nesting = {len(model.checkpoints)}] " + name
+            name = f"[transient, nesting = {model.curr_nesting}] " + name
         name = f"0x{code_offset:<2x}: {name}"
         if code_offset == model.exit_addr - model.code_start - 1:
             name += " [test_case_exit]"
@@ -573,7 +641,7 @@ def bit_count(n):
 
 def pretty_htrace(htrace: HTrace, offset: str = ""):
     final_str = ""
-    counter = Counter(htrace.raw)
+    counter = Counter(htrace.raw) # how many times this trace was observed 
     trace_distribution = sorted(counter.items(), key=lambda x: x[1], reverse=True)
 
     if CONF.executor_mode == "TSC":
@@ -593,6 +661,21 @@ def pretty_htrace(htrace: HTrace, offset: str = ""):
                 + CYAN + s[48:56] + YELLOW + s[56:64] \
                 + COL_RESET + s[64:]
         final_str += offset + s + f" [{c}]\n"
+    return final_str
+
+def pretty_htrace_per_rep(htrace: HTrace, offset: str = ""):
+    final_str = "" 
+
+    for i, t in enumerate(htrace.raw):
+        s = f"{t:064b}"
+        s = s.replace("0", ".").replace("1", "^")
+        if CONF.color:
+            s = CYAN + s[0:8] + YELLOW + s[8:16] \
+                + CYAN + s[16:24] + YELLOW + s[24:32] \
+                + CYAN + s[32:40] + YELLOW + s[40:48] \
+                + CYAN + s[48:56] + YELLOW + s[56:64] \
+                + COL_RESET + s[64:]
+        final_str += offset + s + f" [{i}]\n"
     return final_str
 
 

@@ -4,3 +4,4 @@ max_successors_per_bb: 2
 min_successors_per_bb: 2
 min_bb_per_function: 3
 max_bb_per_function: 3
+executor_sample_sizes: [50]

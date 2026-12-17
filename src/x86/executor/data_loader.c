@@ -34,6 +34,7 @@ int load_sandbox_data(int input_id)
                 // ((uint64_t *) sandbox->underflow_pad)[j] = 0;
                 ((uint64_t *)dest->overflow_pad)[j] = 0;
             }
+            memset(&dest->stack_area[0], 0, STACK_AREA_SIZE * sizeof(char)); //Initialized the stack_area with zeroes
         }
 
         // Initialize the main and faulty areas of the sandbox data
@@ -42,6 +43,7 @@ int load_sandbox_data(int input_id)
         for (int j = 0; j < MAIN_AREA_SIZE / 8; j += 1) {
             main_dest[j] = main_src[j];
         }
+
 
         uint64_t *faulty_src = (uint64_t *)source->faulty_area;
         uint64_t *faulty_dest = (uint64_t *)dest->faulty_area;
@@ -67,6 +69,7 @@ int load_sandbox_data(int input_id)
         reg_dest[7] = (uint64_t)sandbox->data[0].main_area + LOCAL_RSP_OFFSET;
     }
 
+    //TODO: put here block target
     // - Initialize SIMD registers
     // Note: GPRs will be initialized directly by the test case template; see code_loader.c
     uint64_t *simd_src = (uint64_t *)&get_input_fragment_unsafe(input_id, 0)->reg_init_region[64];

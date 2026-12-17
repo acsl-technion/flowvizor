@@ -8,6 +8,33 @@ contract_observation_clause: loads+stores+pc
 contract_execution_clause:
   - no_speculation
 
+# instruction_blocklist:
+# - cmpsb
+# - cmpsd
+# - cmpsw
+# - cmpsq
+# - scasb
+# - scasd
+# - scasw
+# - scasq
+# - repe cmpsb
+# - repe cmpsd
+# - repe cmpsw
+# - repe cmpsq
+# - repe scasb
+# - repe scasd
+# - repe scasw
+# - repe scasq
+# - repne cmpsb
+# - repne cmpsd
+# - repne cmpsw
+# - repne cmpsq
+# - repne scasb
+# - repne scasd
+# - repne scasw
+# - repne scasq
+# - cpuid
+
 # tested instructions
 instruction_categories:
   - BASE-BINARY
@@ -28,6 +55,8 @@ enable_speculation_filter: true
 enable_observation_filter: true
 enable_priming: false
 input_gen_entropy_bits: 16
+# min_successors_per_bb: 2
+max_successors_per_bb: 2
 min_bb_per_function: 2
 max_bb_per_function: 2
 program_size: 16

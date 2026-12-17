@@ -12,10 +12,10 @@ from copy import deepcopy
 from typing import List, Dict, Set, Optional
 
 from ..isa_loader import InstructionSet
-from ..interfaces import TestCase, Operand, RegisterOperand, FlagsOperand, MemoryOperand, \
-    ImmediateOperand, AgenOperand, OT, Instruction, BasicBlock, InstructionSpec, \
+from ..interfaces import LabelOperand, TestCase, Operand, RegisterOperand, FlagsOperand, MemoryOperand, \
+    ImmediateOperand, AgenOperand, OT, Instruction, BasicBlock, InstructionSpec, DispatchTable, \
     MAIN_AREA_SIZE, FAULTY_AREA_SIZE, SANDBOX_DATA_SIZE, Function, ActorPL, PAGE_SIZE, \
-    GeneratorException
+    GeneratorException, get_sandbox_addr
 from ..generator import ConfigurableGenerator, RandomGenerator, Pass, Printer
 from ..config import CONF
 from .x86_target_desc import X86TargetDesc
@@ -46,6 +46,7 @@ class X86Generator(ConfigurableGenerator, abc.ABC):
             X86PatchUndefinedFlagsPass(self.instruction_set, self),
             X86SandboxPass(self.target_desc, self.faults),
             X86PatchUndefinedResultPass(),
+            X86BuildIndirectBranchPass(),
         ]
         if self.faults.non_canonical_access:
             self.passes.append(X86NonCanonicalAddressPass())
@@ -55,14 +56,64 @@ class X86Generator(ConfigurableGenerator, abc.ABC):
         self.printer = X86Printer(self.target_desc)
 
     def get_return_instruction(self) -> Instruction:
-        return Instruction("ret", False, "", True)
+        return Instruction("ret", False, "BASE-RET", True)
+        #TODO: update implicit operands (rsp, rip, mem[rsp])
 
     def get_unconditional_jump_instruction(self) -> Instruction:
         return Instruction("jmp", False, "UNCOND_BR", True)
 
+    def get_call_alternative_instructions(self) -> List[Instruction]:
+        """
+        Returns a gadget that replaces the call instruction. (lea + push + jmp)
+        """
+        SIZE_OF_PUSH_AND_JMP_INSTRUCTION = 1 + 5 # should be used with disassembler here
+        register_src = "rbp"
+        lea = Instruction("lea", True) \
+                .add_op(RegisterOperand(register_src, 64, False, True)) \
+                .add_op(MemoryOperand(f"rip + {SIZE_OF_PUSH_AND_JMP_INSTRUCTION}", 64, True, False),)
+
+        push = Instruction("push", True, "BASE-PUSH") \
+                .add_op(RegisterOperand(register_src, 64, True, False))
+            # NOTE: not referring to the stack pointer, for not raising an exception in developing
+        nops = [Instruction("nop", True, "BASE-NOP", False) for _ in range(3)]
+
+        jmp = self.get_unconditional_jump_instruction()
+        jmp.is_instrumentation = True
+
+        return [lea, push, jmp], nops
+    
+    def get_clflush_rsp(self) -> Instruction:
+        """ Returns an instruction that flushes from the cache the address that RSP points to."""
+        
+        # NOTE: on prime+probe it would harm measurements if inside.
+        if CONF.executor_mode == "F+R": 
+            return Instruction("clflush", True, "CLFSH-MISC", False) \
+                .add_op(MemoryOperand("rsp", 64, True, False)) 
+        else:
+            return Instruction("nop", True, "BASE-NOP", False)
+
+
     def get_elf_data(self, test_case: TestCase, obj_file: str) -> None:
         self.elf_parser.parse(test_case, obj_file)
 
+
+    def get_security_premitives_instructions(self) -> List[Instruction]:
+        """ Returns a list of security premitives instructions """
+        instructions = []
+        for name in CONF.security_premitives:
+            if name == 'IBPB':
+                instr = Instruction("macro", category="MACRO") \
+                    .add_op(LabelOperand(".execute_ibpb")) \
+                    .add_op(LabelOperand(".noarg"))
+            elif name == 'IBHF':
+                instr = Instruction("macro", category="MACRO") \
+                    .add_op(LabelOperand(".execute_ibhf")) \
+                    .add_op(LabelOperand(".noarg"))
+            else:
+                raise GeneratorException(f"Unknown security premitive {name}")
+
+            instructions.append(instr)
+        return instructions
 
 class X86lfencePass(Pass):
 
@@ -76,8 +127,22 @@ class X86lfencePass(Pass):
 
                 for instr in insertion_points:
                     bb.insert_after(instr, Instruction("lfence", True))
+                    SIZE_OF_PUSH_AND_JMP_INSTRUCTION = 5 #Magic number from before
+                    LFENCE_SIZE = 3
+                    if instr.is_instrumentation and instr.name == "lea":
+                        # change offset to contain 3 lfences
+                        instr.operands[1]  = (MemoryOperand(f"rip + {SIZE_OF_PUSH_AND_JMP_INSTRUCTION + 3*LFENCE_SIZE}", 64, True, False),)
 
-
+            
+            
+class X86BuildIndirectBranchPass(Pass):
+    def run_on_test_case(self, test_case: TestCase) -> None:
+        
+        # for func in test_case.functions:
+        #     start_point = func[0].start
+        #     instr = Instruction("push")
+        #     for bb in func:
+        pass                
 class X86NonCanonicalAddressPass(Pass):
 
     def run_on_test_case(self, test_case: TestCase) -> None:
@@ -218,28 +283,35 @@ class X86SandboxPass(Pass):
         self.target_desc = target_desc
         self.faults = faults
 
-        input_memory_size = MAIN_AREA_SIZE + FAULTY_AREA_SIZE
+        input_memory_size = MAIN_AREA_SIZE + FAULTY_AREA_SIZE # value: 2*2^(12) = 2^13
         mask_size = int(math.log(input_memory_size, 2))
         self.sandbox_address_mask = "0b" + "1" * mask_size
 
     def run_on_test_case(self, test_case: TestCase) -> None:
         for func in test_case.functions:
-            for bb in func:
+            dispatch_table = func.dispatch_table
+            for bb_idx, bb in enumerate(func):
                 # collect all instructions that require sandboxing
                 memory_instructions = []
                 divisions = []
+                indirect_branches = []
                 bit_tests = []
                 repeated_instructions = []
                 corrupted_cf = []
                 enclu = []
-                for inst in bb:
+                for inst in list(bb) + bb.terminators:
                     if inst.is_instrumentation or inst.is_from_template:
                         continue
 
-                    if inst.has_mem_operand(True):
+                    # NOTE: for not adding changing the dest from [rax] to [r14+rax]
+                    if "INDIRECT" in inst.category:
+                        indirect_branches.append(inst)
+
+                    elif inst.has_mem_operand(True):
                         memory_instructions.append(inst)
                     if inst.name in ["div", "rex div", "idiv", "rex idiv"]:
                         divisions.append(inst)
+                    # NOTE: can check only the terminator (unless we would support call*)
                     elif inst.name in self.bit_test_names:
                         bit_tests.append(inst)
                     elif "rep" in inst.name:
@@ -255,6 +327,9 @@ class X86SandboxPass(Pass):
 
                 for inst in divisions:  # must be after memory accesses
                     self.sandbox_division(inst, bb, func.owner.name)
+
+                for inst in indirect_branches:
+                    self.sandbox_indirect_branch(inst, bb, dispatch_table)
 
                 for inst in bit_tests:
                     self.sandbox_bit_test(inst, bb)
@@ -307,6 +382,10 @@ class X86SandboxPass(Pass):
             # instrument each operand to sandbox the memory accesses
             for address_reg, mem_operand in uniq_operands.items():
                 imm_width = mem_operand.width if mem_operand.width <= 32 else 32
+                if address_reg not in self.target_desc.registers[64]:
+                    # NOTE: a very problematic line, as this check makes sure, there is no access to blocked register --- HANDLE
+                    # TODO: find a better solution
+                    continue
                 assert address_reg in self.target_desc.registers[64], \
                     f"Unexpected address register {address_reg} used in {instr}"
                 apply_mask = Instruction("and", True) \
@@ -318,14 +397,14 @@ class X86SandboxPass(Pass):
                 add_base = Instruction("add", True) \
                     .add_op(RegisterOperand(address_reg, mem_operand.width, True, True)) \
                     .add_op(RegisterOperand("r14", 64, True, False)) \
-                    .add_op(FlagsOperand(["w", "w", "undef", "w", "w", "", "", "", "w"]), True)
+                    .add_op(FlagsOperand(["w", "w", "undef", "w", "w", "", "", "", "w"]), True) # I think it's a bug :(
                 parent.insert_before(instr, add_base)
 
                 # restore the original register value
                 remove_base = Instruction("sub", True) \
                     .add_op(RegisterOperand(address_reg, mem_operand.width, True, True)) \
                     .add_op(RegisterOperand("r14", 64, True, False)) \
-                    .add_op(FlagsOperand(["w", "w", "undef", "w", "w", "", "", "", "w"]), True)
+                    .add_op(FlagsOperand(["w", "w", "undef", "w", "w", "", "", "", "w"]), True) # I think it's a bug :(
                 parent.insert_after(instr, remove_base)
             return
 
@@ -486,6 +565,64 @@ class X86SandboxPass(Pass):
                 .add_op(ImmediateOperand("1", 8)) \
                 .add_op(FlagsOperand(["w", "w", "undef", "w", "w", "", "", "", "undef"]), True)
             parent.insert_before(inst, instrumentation)
+  
+    def sandbox_indirect_branch(self, instr: Instruction, parent: BasicBlock, dispatch_table: DispatchTable):
+        #currently use same memory region for all basic blocks (it will probably reach infinte loop -- who cares :)
+            mem_operands = instr.operands
+            # should access [r14 + (dispatch_table_offset+current_basic_block_offset)+reg_index]
+    
+            assert len(mem_operands) == 1, \
+                f"Instructions with multiple memory accesses are not yet supported: {instr.name}"
+
+            # For now cosntant size for each basic block (size = 4 * 2)
+            # TODO: think how to handle varying number of entries
+            
+            entry_size = dispatch_table.get_entry_size() # TODO: change not to magic number of 64 bit
+            # bb_size = 4 # TODO: change according to number in bb
+            targets = dispatch_table.get_bb_targets(parent.name)
+            bb_size = len(targets) # TODO: change according to number in bb
+
+            entry_idx = dispatch_table.get_bb_index(parent.name) # TODO: change to current basic block offset
+            entry_offset = entry_idx * entry_size
+            #can use also 
+
+            dispatch_table_offset = get_sandbox_addr(0,"dispatch_table") + dispatch_table.get_offset() # diff from r14
+            
+
+            mem_operand: Operand = mem_operands[0]
+
+            address_reg = mem_operand.value
+            imm_width = mem_operand.width if mem_operand.width <= 32 else 32 # TODO: understand
+            
+            mask = "0b" + "1"*int(math.log2(bb_size)) + "0"*int(math.log2(entry_size)) # number of entries: 4 * 2 (each one is 8 bytes) 
+            # TODO: should be smarter for allowing access to null pointers and others. (We want to reach non-mapped addresses - so there won't be arch violations).
+            if CONF.allow_indirect_branch_faults:
+                if random.random() > .90:
+                    # allow a fault to happen
+                    mask = "0b" + "1"*int(random.randint(2* math.log2(bb_size), 20)) + "0"*int(math.log2(entry_size)-1) # number of entries: 4 * 2 (each one is 8 bytes)
+            block_last_instruction = parent.get_last()
+            #can be used with modulo
+            apply_mask = Instruction("and", True) \
+                .add_op(RegisterOperand(address_reg, mem_operand.width, True, True)) \
+                .add_op(ImmediateOperand(mask, imm_width)) \
+                .add_op(FlagsOperand(["w", "w", "undef", "w", "w", "", "", "", "w"]), True)
+            parent.insert_after(block_last_instruction, apply_mask)
+
+            #align to address of entry
+            # shift_reg = Instruction("shl", True)\
+            #     .add_op(RegisterOperand(address_reg, mem_operand.width, True, True)) \
+            #     .add_op(ImmediateOperand("3", 8))
+            # parent.insert_after(apply_mask, shift_reg) # after apply_mask
+
+            #TODO: maybe change with r14 + imm + address_reg
+            add_base = Instruction("add", True) \
+                .add_op(RegisterOperand(address_reg, mem_operand.width, True, True)) \
+                .add_op(ImmediateOperand(bin(entry_offset+dispatch_table_offset),imm_width)) \
+                .add_op(FlagsOperand(["w", "w", "undef", "w", "w", "", "", "", "w"]), True) # check
+            parent.insert_after(apply_mask, add_base) # after apply_mask
+        
+            instr.get_mem_operands()[0].value = "r14 + " + address_reg # maybe add the (dispatch table+entry offset here)
+            return
 
     def sandbox_bit_test(self, inst: Instruction, parent: BasicBlock):
         """
@@ -522,10 +659,12 @@ class X86SandboxPass(Pass):
         parent.delete(inst)
 
     def sandbox_repeated_instruction(self, inst: Instruction, parent: BasicBlock):
+        #upper bound the rcx value
         apply_mask = Instruction("and", True) \
             .add_op(RegisterOperand("rcx", 64, True, True)) \
             .add_op(ImmediateOperand("0xff", 8)) \
             .add_op(FlagsOperand(["w", "w", "undef", "w", "w", "", "", "", "w"]), True)
+        #make it least 1
         add_base = Instruction("add", True) \
             .add_op(RegisterOperand("rcx", 64, True, True)) \
             .add_op(ImmediateOperand("1", 1)) \
@@ -611,7 +750,7 @@ class X86PatchUndefinedFlagsPass(Pass):
                         elif f in ['w']:
                             has_write = True
             if not has_read and has_write:
-                self.patch_candidates.append(instruction_spec)
+                self.patch_candidates.append(instruction_spec) # write but don't read (so handles the problem)
 
     def run_on_test_case(self, test_case: TestCase) -> None:
         for func in test_case.functions:
@@ -620,7 +759,7 @@ class X86PatchUndefinedFlagsPass(Pass):
                 all_instructions: List[Instruction] = []
                 for inst in bb:
                     all_instructions.append(inst)
-                if len(bb.terminators) == 2:  # include conditional terminators
+                if len(bb.terminators) == 2:  # include conditional terminators (what about jmp?)
                     all_instructions.append(bb.terminators[0])
 
                 # keep track of the FLAGS dependencies as we iterate over instructions
@@ -629,17 +768,24 @@ class X86PatchUndefinedFlagsPass(Pass):
                 # walk the list in inverse order
                 while all_instructions:
                     inst = all_instructions.pop()
-                    if inst.is_from_template:
-                        continue
-
                     flags: Optional[FlagsOperand] = inst.get_flags_operand()
-                    if not flags:
-                        continue
+                    
+                    # if instruction is call or alternative call (non-terminator jmp)
+                    # last instruction of call_alternative is nop
+                    if inst.name == "call" or (inst.name == "nop" and inst.is_instrumentation):
+                        undef_flags = flags_to_set
+                    
+                    else:
+                        if inst.is_from_template:
+                            continue
 
-                    # fix undefined flags by adding another instruction in-between
-                    undef_flags = [i for i in flags.get_undef_flags() if i in flags_to_set]
+                        if not flags:
+                            continue
+
+                        # fix undefined flags by adding another instruction in-between
+                        undef_flags = [i for i in flags.get_undef_flags() if i in flags_to_set] # what it uses (from the undefined flags)
                     if undef_flags:
-                        patches = self.find_flags_patch(undef_flags, flags_to_set)
+                        patches = self.find_flags_patch(undef_flags, flags_to_set) # what those flags
                         for patch in patches:
                             bb.insert_after(inst, patch)
                             patch.is_instrumentation = True
@@ -647,13 +793,14 @@ class X86PatchUndefinedFlagsPass(Pass):
                             for f in patch.get_flags_operand().get_write_flags():  # type: ignore
                                 flags_to_set.discard(f)
 
+                    if flags:
                     # remove the flags overwritten by the instruction
-                    for f in flags.get_write_flags():
-                        flags_to_set.discard(f)
-
-                    # add new flag dependencies
-                    for f in flags.get_read_flags():
-                        flags_to_set.add(f)
+                        for f in flags.get_write_flags():
+                            flags_to_set.discard(f)
+                            
+                        # add new flag dependencies
+                        for f in flags.get_read_flags():
+                            flags_to_set.add(f)
 
                 # make sure that we do not have undefined flags when we enter the BB
                 if flags_to_set:
@@ -663,14 +810,18 @@ class X86PatchUndefinedFlagsPass(Pass):
                         if inst.name != "macro":
                             break
                         inst = inst.next
-                    if not inst:
-                        self.LOG.error("X86PatchUndefinedFlagsPass: No place to insert a patch")
+                    # bb contains instructions (not only terminators)
+                    if not inst and len(bb.terminators) < 1: # bb is totally empty
+                        self.LOG.error("generator", f"problem with: {bb.name}, flags: {flags_to_set}")
+                        self.LOG.error("generator", "X86PatchUndefinedFlagsPass: No place to insert a patch")
 
-                    patches = self.find_flags_patch(list(flags_to_set), flags_to_set)
+                    patches = self.find_flags_patch(list(flags_to_set), flags_to_set)                        
+                    # bb contains at least inner instruction or a terminations
                     for patch in patches:
                         bb.insert_before(inst, patch)
                         patch.is_instrumentation = True
 
+                
     def find_flags_patch(self, undef_flags, flags_to_set) -> List[Instruction]:
         """
         Find an instruction sequence that would overwrite a list of flags
@@ -847,9 +998,11 @@ class X86Printer(Printer):
     def print_function(self, func: Function, file):
         file.write(f".section .data.{func.owner.name}\n")
         file.write(f"{func.name}:\n")
+        func_num = int(func.name.split("_")[-1])
         for bb in func:
             self.print_basic_block(bb, file)
-
+            # file.write(f".after_{func_num}_{bb.name.lower()}:\n")
+            # file.write("nop\n"*4)
         self.print_basic_block(func.exit, file)
 
     def print_basic_block(self, bb: BasicBlock, file):

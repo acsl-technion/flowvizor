@@ -31,7 +31,7 @@ The oracle simulates the BPU of Intel's Golden Cove.
 ```sh
 # 1. Clone
 cd ~
-git clone https://github.com/acsl-technion/flowvizor-sca-fuzzer.git
+git clone https://github.com/acsl-technion/flowvizor.git
 
 # 2. Python environment
 sudo apt-get install python3 python3-venv
@@ -44,7 +44,7 @@ sudo apt-get install build-essential msr-tools
 # building a kernel module requires kernel headers
 sudo apt-get install linux-headers-$(uname -r) linux-headers-generic
 # building the module
-cd ~/flowvizor-sca-fuzzer/src/x86/executor
+cd ~/flowvizor/src/x86/executor
 make uninstall                # an error is fine if no module is loaded
 make clean
 make
@@ -81,7 +81,7 @@ For the evaluations that each branch supports, and how to run them, see
 Run all commands from the main folder, with the Python environment active:
 
 ```sh
-cd ~/flowvizor-sca-fuzzer
+cd ~/flowvizor
 source ~/venv-revizor/bin/activate
 ```
 

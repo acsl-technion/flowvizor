@@ -677,6 +677,9 @@ class X86MacroInterpreterIndirectPredictors(X86MacroInterpreter):
         pass
 
 
+INDIRECT_DECODER = cap.Cs(cap.CS_ARCH_X86, cap.CS_MODE_64)
+INDIRECT_DECODER.detail = True
+
 class X86UnicornIndirect(X86UnicornIndirectSpec):
     """
     Contract for indirect branch mispredicitons.
@@ -771,8 +774,7 @@ class X86UnicornIndirect(X86UnicornIndirectSpec):
         flags: int = emulator.reg_read(ucc.UC_X86_REG_EFLAGS)  # type: ignore
         rcx: int = emulator.reg_read(ucc.UC_X86_REG_RCX)  # type: ignore
 
-        decoder = cap.Cs(cap.CS_ARCH_X86, cap.CS_MODE_64) #TODO: define once
-        decoder.detail = True
+        decoder = INDIRECT_DECODER
         instructions = [i for i in decoder.disasm(code, code_address)] # guessing it knows how many bytes to read
         target = None
         instruction_type = 0 #TODO: should be direct jmp, indirect jmp (call/jmp), conditional jmp, loop, None (MAYBE using enums)
@@ -867,20 +869,7 @@ class X86UnicornIndirect(X86UnicornIndirectSpec):
     # Important TODO: 
     def _checkpoint_micro_components(self) -> Dict[str, Any]:
         previous_ibp = self.ibp
-        if self.curr_nesting == 0:
-            new_ibp = X86UnicornIndirect.create_bp()
-            new_ibp.phr = copy.deepcopy(previous_ibp.phr)
-            new_ibp.last_prediction = copy.deepcopy(previous_ibp.last_prediction)
-            new_ibp.ibp = previous_ibp.ibp.fork()
-            new_ibp.btb = previous_ibp.btb.fork()
-
-        else:
-            new_ibp = X86UnicornIndirect.create_bp()
-            new_ibp.phr = copy.deepcopy(previous_ibp.phr)
-            new_ibp.last_prediction = copy.deepcopy(previous_ibp.last_prediction)
-            new_ibp.ibp = previous_ibp.ibp
-            new_ibp.btb = previous_ibp.btb
-
+        new_ibp = copy.deepcopy(self.ibp)
         self.ibp = new_ibp
         return {
             "ibp": previous_ibp,

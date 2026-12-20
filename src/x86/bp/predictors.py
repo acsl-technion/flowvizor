@@ -1125,31 +1125,27 @@ class IndirectOneLevel(IndirectBranchPredictor):
 
         return prediction
 
+class LazySets(dict):
+    """Predictor sets, created on first use. An out-of-range index raises, like a list."""
+    def __init__(self, sets_number):
+        super().__init__()
+        self.sets_number = sets_number
+
+    def __missing__(self, index):
+        if not 0 <= index < self.sets_number:
+            raise IndexError(f"set index {index} out of range")
+        self[index] = []
+        return self[index]
+
 class IndirectTaggedTable:
     def __init__(self, sets_number=pow(2, 10), ways_number=12,
                  ip_based_only=False):
 
         self.ways_number = ways_number
-        self.table = [[] for _ in range(sets_number)]
+        self.table = LazySets(sets_number)
 
         self.entry_class = Entry
         self.lowest = True
-
-        # Sets that this instance has already copied / owns.
-        self._owned_sets = set()
-
-    def fork(self):
-        """Create a copy-on-write snapshot of this table."""
-        child = copy.copy(self)
-        child.table = self.table.copy()
-        child._owned_sets = set()
-        return child
-
-    def _ensure_owned(self, index):
-        """Copy a set before modifying it if it is shared."""
-        if index not in self._owned_sets:
-            self.table[index] = self.table[index].copy()
-            self._owned_sets.add(index)
 
     def predict(self, pc: bitarray, phr: bitarray):
         prediction = None
@@ -1162,7 +1158,6 @@ class IndirectTaggedTable:
 
                 # NOTE: update LRU
                 if i != 0:
-                    self._ensure_owned(index)
                     self.table[index].insert(0, self.table[index].pop(i))
 
                 break
@@ -1178,9 +1173,6 @@ class IndirectTaggedTable:
             print(f"when updating: {index}")
 
         tag = self.calc_tag(pc, phr)
-
-        # Ensure this set is private before modifying it.
-        self._ensure_owned(index)
 
         if prediction == target:
             self.table[index][0].update_correct(target)
@@ -1407,12 +1399,6 @@ class IndirectTAGEPredictor:
     
         pass
 
-    def fork(self):
-        child = copy.copy(self)
-        child.tagged_predictors = [
-            table.fork() for table in self.tagged_predictors
-        ]
-        return child
 #BTB + IBP
 PC_LENGTH = 64
 class IndirectCombinedPredictor:
